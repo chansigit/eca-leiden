@@ -744,8 +744,11 @@ template <class W>
 int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads) {
     const int T = std::max(1, threads);
     const Pin pin(T);
+    // Each edge above the diagonal looks up its mirror; the rows have no duplicates, so equal counts above and below
+    // the diagonal then mean every edge below is one of those mirrors (half the lookups of checking every edge)
     int bad = 0;
-#pragma omp parallel for schedule(dynamic, 1024) num_threads(team(T)) if (T > 1) reduction(max : bad)
+    i64 up = 0, lo = 0;
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(team(T)) if (T > 1) reduction(max : bad) reduction(+ : up, lo)
     for (i32 u = 0; u < n; ++u)
         for (i64 e = ptr[u]; e < ptr[u + 1]; ++e) {
             const i32 v = idx[e];
@@ -757,7 +760,10 @@ int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads) {
                 b = 3;
             else if (x < 0)
                 b = 2;
-            else if (v != u) {
+            else if (v < u)
+                ++lo;
+            else if (v > u) {
+                ++up;
                 const i32* row = idx + ptr[v];
                 const i32* end = idx + ptr[v + 1];
                 const i32* f = std::lower_bound(row, end, u);
@@ -765,7 +771,7 @@ int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads) {
             }
             bad = std::max(bad, b);
         }
-    return bad;
+    return bad ? bad : up != lo ? 1 : 0;
 }
 
 template int check<float>(i32, const i64*, const i32*, const float*, int);

@@ -38,8 +38,8 @@ the code is our own.
 
 Three things make threaded results differ from run to run; each has a rule:
 
-- **Who goes first.** Local moving runs colour by colour (a greedy colouring in an order drawn from the seed; no two
-  neighbours share a colour). Within a colour every vertex first decides where to go from the same state, then all
+- **Who goes first.** Local moving runs colour by colour (a greedy colouring in vertex order, no two neighbours
+  sharing a colour; the seed draws the order of the colours). Within a colour every vertex first decides where to go from the same state, then all
   move. Graphs under 2,048 vertices move one vertex at a time in a seed-drawn order.
 - **Floating-point sums.** Community totals and the stop criterion are summed in 64-bit fixed point (scaled from the
   graph's total weight), so the order of the additions does not matter.
@@ -58,20 +58,47 @@ mean of five seeds each, in 1e-4, on six graphs from ECA-RSI runs (9,007 to 122,
 
 | graph | r 0.1 | 0.3 | 0.5 | 1 | 2 | 3 | 5 | 10 |
 |---|---|---|---|---|---|---|---|---|
-| OSP sample, 9,007 | -1 | -1 | -60 | +23 | +7 | +10 | +13 | +17 |
-| lung zoom-in, 17,756 | -2 | -11 | +13 | +5 | +26 | +3 | +22 | +21 |
-| PBMC68k T cells, 57,592 | -12 | -46 | +87 | +12 | +17 | +12 | +21 | +24 |
-| lung cross-sample, 58,712 | +4 | -1 | +3 | +3 | +11 | +11 | +17 | +10 |
-| PBMC68k cross-sample, 67,573 | -9 | -21 | +7 | +10 | +23 | +29 | +33 | +32 |
-| lymph node cross-sample, 122,695 | -6 | -2 | +7 | +17 | +7 | 0 | +11 | +20 |
+| OSP sample, 9,007 | -1 | -1 | +22 | +20 | +9 | +6 | +11 | +16 |
+| lung zoom-in, 17,756 | -2 | -19 | +12 | +20 | +16 | +16 | +26 | +24 |
+| PBMC68k T cells, 57,592 | -10 | +9 | +120 | +20 | +46 | +32 | +41 | +24 |
+| lung cross-sample, 58,712 | +3 | -1 | +1 | +4 | +14 | +17 | +13 | +21 |
+| PBMC68k cross-sample, 67,573 | +4 | +22 | +13 | +5 | +41 | +39 | +39 | +34 |
+| lymph node cross-sample, 122,695 | -5 | -6 | +4 | +24 | +32 | +36 | +37 | +24 |
 
 Below resolution 1 the differences are within igraph's own seed-to-seed spread (one seed landing in a poorer local
-optimum moves a mean by 10-60 there, for either program). Details and every other experiment:
+optimum moves a mean of five by 10-60 there, for either program; lung zoom-in at r 0.3 over 20 seeds: igraph 0.90874,
+eca-leiden 0.90799, standard deviation 16-18 for both). Details and every other experiment:
 [docs/experiments.md](docs/experiments.md).
 
 ## Speed
 
-SPEED_TABLE
+Seconds per call on one 16-CPU allocation (Intel Xeon Gold 5118, 2.3 GHz; its 16 CPUs are 12 on one socket and 4 on
+the other, and 4 CPUs here span both): eca-leiden as a pool task runs it (the process's CPU set is the T CPUs, so
+the threads are pinned), best of 3, the whole call including the input check; igraph's `community_leiden` called
+directly (two iterations, mean of seeds 0-2); scanpy's `sc.tl.leiden(flavor="igraph", n_iterations=2)`;
+GVE-Leiden as published (one iteration; threads race, so its result changes from run to run), best of 3.
+
+| graph, r | eca-leiden 1 / 4 / 16 threads | igraph | scanpy | GVE-Leiden 1 / 4 / 16 threads |
+|---|---|---|---|---|
+| OSP sample (9,007), 0.5 | 0.056 / 0.049 / 0.043 | 0.100 | | |
+| OSP sample, 2 | 0.081 / 0.062 / 0.060 | 0.108 | | |
+| lung zoom-in (17,756), 0.5 | 0.095 / 0.066 / 0.051 | 0.179 | | |
+| lung zoom-in, 2 | 0.125 / 0.082 / 0.057 | 0.196 | | |
+| PBMC68k T cells (57,592), 0.5 | 0.475 / 0.278 / 0.201 | 1.389 | | |
+| PBMC68k T cells, 2 | 0.690 / 0.379 / 0.261 | 1.608 | | |
+| lung cross-sample (58,712), 0.5 | 0.349 / 0.191 / 0.116 | 0.893 | | |
+| lung cross-sample, 2 | 0.453 / 0.240 / 0.137 | 0.941 | | |
+| PBMC68k cross-sample (67,573), 0.5 | 0.561 / 0.299 / 0.206 | 1.648 | 4.569 | 0.411 / 0.163 / 0.130 |
+| PBMC68k cross-sample, 2 | 0.754 / 0.387 / 0.244 | 1.912 | 4.825 | 0.550 / 0.179 / 0.128 |
+| lymph node cross-sample (122,695), 0.5 | 1.087 / 0.500 / 0.300 | 3.691 | 8.900 | 0.811 / 0.267 / 0.169 |
+| lymph node cross-sample, 2 | 1.433 / 0.640 / 0.338 | 3.787 | 9.172 | 0.902 / 0.279 / 0.161 |
+
+On one thread eca-leiden takes 30-55 % of igraph's time (scanpy's: 12-16 %), and two or three iterations where GVE
+runs one; GVE's modularity on these graphs is lower (PBMC68k r 0.5 0.842-0.847 at 16 threads against 0.853, lymph
+r 2 0.777-0.779 against 0.794). Past 4-8 threads the gain flattens: the colour-by-colour steps meet at a barrier
+per colour, the largest community's refinement is one thread's job, and the threads share the community arrays
+across the socket link (docs/experiments.md, sections 14-19). Several resolutions at once: `leiden_many`
+(section 10).
 
 ## Build and test
 

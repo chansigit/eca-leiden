@@ -414,6 +414,10 @@ The Python wrapper checked symmetry with scipy's `a != a.T`, on one thread, at e
 1.6 million edges and 0.112 s for lymph's 2.8 million, a fifth to a third of a 16-thread call, outside the time
 the C++ code reports. The check (index range, finite, non-negative, every edge's mirror present with the same
 weight, by binary search in the sorted rows) is now one C++ pass on the call's threads; leiden_many runs it once.
+Looking up the mirror of every edge took 0.088 s on one thread for PBMC68k, more than scipy; looking up only the
+edges above the diagonal and comparing the counts above and below (rows have no duplicates, so equal counts make
+every edge below a mirror) takes 0.049 s on one thread, 0.014 s on four, 0.004 s on 16 (lymph 0.078 / 0.029 /
+0.009 s, scipy 0.112 s).
 
 Whole-call wall seconds (`abw.py`, best of 3, threads pinned to this node's first T CPUs; start = section 12's
 code, then section 14, then sections 17-18):

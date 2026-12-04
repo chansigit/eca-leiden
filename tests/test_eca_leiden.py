@@ -92,8 +92,9 @@ def test_bad_input():
     with pytest.raises(ValueError):
         el.leiden(sp.csr_matrix(np.ones((3, 4))), num_threads=1)
     for T in (1, 4):
-        with pytest.raises(ValueError, match="symmetric"):
-            el.leiden(sp.triu(a).tocsr(), num_threads=T)
+        for half in (sp.triu, sp.tril):  # mirrors missing above, or below the diagonal
+            with pytest.raises(ValueError, match="symmetric"):
+                el.leiden(half(a).tocsr(), num_threads=T)
         b = a.copy()
         b.data[0] *= 2  # the mirror edge keeps its weight
         with pytest.raises(ValueError, match="symmetric"):
