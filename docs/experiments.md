@@ -226,3 +226,88 @@ at 67,573), so checking the graph once per sweep saves little.
 
 Starting a resolution from a neighbouring resolution's result (like iteration 2 starts from iteration 1) was not
 tried: a resolution's labels would then depend on which other resolutions the sweep holds (owner: not wanted).
+
+## 11. Where one resolution spends its time; sweeps per level 20 -> 6 (kept) (`prof.py`, `single.py`, `sweeps.py`)
+
+Owner 2026-12-04: one resolution still has much room. PBMC68k cross-sample r 0.5, one thread, 0.533 s
+(ECA_LEIDEN_VERBOSE=1): local moving 0.245 s, of which level 0 of the first iteration 0.214 s; refinement 0.146 s
+(level 0: 0.041 s per iteration); aggregation 0.10 s; colouring 0.032 s (one thread by design, so its share grows
+with the threads: 13 % of the 0.246 s at four). Iterations 2 and 3 cost 0.09 s each, mostly refinement and
+aggregation of level 0, whose local moving takes 3-5 sweeps.
+
+Level 0 of the first iteration ran into the cap of 20 sweeps: after four sweeps (49,117, 14,202, 6,337, 3,336
+moves) the moves grew again, 2,810 to 11,817 per sweep in sweeps 5-14 and 561 in sweep 20, with real gains (the
+sum of the sweeps' gains matches the partition's modularity): communities merging into each other one vertex at a
+time, which the aggregate graph does in one move.
+
+Two things that did not help:
+
+- Stopping level 0 earlier by tolerance (1e-2 at level 0, 1e-4 at level 1): no time saved, as every sweep's gain
+  is above both (pbmc_cross r 0.5 0.207 -> 0.208 s; lymph 0.377 -> 0.377 s).
+- Renumbering the vertices by reverse Cuthill-McKee so neighbours sit close in memory (mean |i - j| of an edge
+  22,513 -> 6,480 on pbmc_cross): one thread 0.526 -> 0.471 s, four 0.199 -> 0.189 s, but the renumbering itself
+  (scipy) takes 0.070 s (lymph 0.130 s). Dropped.
+
+The sweep cap, mean RB over seeds 0-4 (four threads; seconds at four threads and at one):
+
+| graph, r | 4 sweeps | 6 | 10 | 20 (before) |
+|---|---|---|---|---|
+| pbmc_cross 0.3 | 0.88360 0.194/0.436 s | 0.88372 0.200/0.456 | 0.88365 0.209/0.474 | 0.88082 0.226/0.530 |
+| pbmc_cross 0.5 | 0.85379 0.189/0.433 | 0.85452 0.192/0.459 | 0.85438 0.200/0.476 | 0.85363 0.212/0.538 |
+| pbmc_cross 1 | 0.77734 0.244/0.590 | 0.77756 0.250/0.610 | 0.77696 0.255/0.630 | 0.77730 0.267/0.693 |
+| pbmc_cross 2 | 0.69146 0.249/0.608 | 0.69110 0.258/0.637 | 0.69101 0.265/0.661 | 0.69009 0.286/0.746 |
+| pbmc_cross 5 | 0.57208 0.272/0.632 | 0.57266 0.291/0.673 | 0.57328 0.308/0.718 | 0.57287 0.327/0.782 |
+| lymph 0.3 | 0.91696 0.327/0.819 | 0.91683 0.346/0.893 | 0.91667 0.369/0.996 | 0.91733 0.393/1.098 |
+| lymph 0.5 | 0.88738 0.320/0.827 | 0.88893 0.337/0.891 | 0.88893 0.362/0.996 | 0.88881 0.389/1.106 |
+| lymph 1 | 0.84397 0.410/1.094 | 0.84446 0.430/1.159 | 0.84457 0.455/1.263 | 0.84424 0.485/1.376 |
+| lymph 2 | 0.79157 0.414/1.101 | 0.79160 0.434/1.174 | 0.79008 0.458/1.280 | 0.78897 0.490/1.404 |
+| lymph 5 | 0.70870 0.420/1.119 | 0.70868 0.442/1.192 | 0.70755 0.467/1.302 | 0.70627 0.507/1.461 |
+| lung_cross 0.3 | 0.95676 0.102/0.263 | 0.95755 0.108/0.287 | 0.95745 0.114/0.311 | 0.95722 0.121/0.340 |
+| lung_cross 0.5 | 0.94070 0.102/0.264 | 0.94104 0.108/0.287 | 0.94104 0.114/0.310 | 0.94089 0.121/0.338 |
+| lung_cross 1 | 0.90991 0.132/0.348 | 0.91010 0.139/0.375 | 0.90997 0.145/0.397 | 0.90966 0.152/0.422 |
+| lung_cross 2 | 0.86966 0.133/0.350 | 0.87023 0.140/0.375 | 0.87033 0.146/0.401 | 0.87018 0.153/0.422 |
+| lung_cross 5 | 0.80855 0.133/0.354 | 0.80882 0.139/0.379 | 0.80843 0.148/0.405 | 0.80862 0.153/0.420 |
+| osp_sample 0.3 | 0.84947 0.025/0.042 | 0.84902 0.026/0.044 | 0.84957 0.026/0.046 | 0.84962 0.027/0.046 |
+| osp_sample 0.5 | 0.78165 0.025/0.043 | 0.77743 0.026/0.046 | 0.77820 0.027/0.048 | 0.77815 0.027/0.049 |
+| osp_sample 1 | 0.69458 0.030/0.059 | 0.69469 0.033/0.063 | 0.69490 0.035/0.068 | 0.69496 0.036/0.071 |
+| osp_sample 2 | 0.58051 0.033/0.061 | 0.58035 0.036/0.066 | 0.58062 0.039/0.071 | 0.58018 0.043/0.076 |
+| osp_sample 5 | 0.45497 0.037/0.064 | 0.45615 0.040/0.068 | 0.45599 0.042/0.072 | 0.45578 0.044/0.073 |
+
+Fewer sweeps are no worse: 6 against 20 is +5e-4 on average over the 20 rows (from -7e-4 to +29e-4), and 10-25 %
+faster on one thread (lymph r 0.5 1.106 -> 0.891 s). Six became the default; 4 is a little faster again but less
+even (lymph r 0.5 -1.5e-3, osp_sample r 0.5 +3.5e-3).
+
+## 12. Sweep cap: the input graph only (kept) (`quality2.py` -> `quality2-2.tsv`; `upper.py` -> `upper-1.tsv`)
+
+Section 9's comparison with igraph repeated with every level capped at 6 sweeps (`quality2-2.tsv`): the three
+large graphs gained (pbmc_cross -1 to +36 against igraph's mean, lymph -7 to +35, in 1e-4), but small graphs lost at
+low resolutions (lung_zoom r 0.3 -24 with all five seeds at 0.9062-0.9065, below igraph's 0.9083-0.9090; osp_sample
+r 0.3 -7). Capping only the input graph's level and leaving the aggregate levels at 20 (mean RB, seeds 0-4, default
+iterations, four threads; seconds):
+
+| graph, r | all levels 6 | input graph 6, others 20 | all levels 20 |
+|---|---|---|---|
+| osp_sample 0.1 / 0.3 / 0.5 | 0.93461 / 0.84902 / 0.77743 | 0.93460 / 0.84916 / 0.77794 | 0.93496 / 0.84962 / 0.77815 |
+| osp_sample 1 / 2 / 5 | 0.69469 / 0.58035 / 0.45615 | 0.69498 / 0.57998 / 0.45547 | 0.69496 / 0.58018 / 0.45578 |
+| lung_zoom 0.1 / 0.3 / 0.5 | 0.96191 / 0.90631 / 0.87738 | 0.96229 / 0.90844 / 0.87732 | 0.96218 / 0.90760 / 0.87716 |
+| lung_zoom 1 / 2 / 5 | 0.82800 / 0.77503 / 0.70141 | 0.82880 / 0.77571 / 0.70163 | 0.82829 / 0.77573 / 0.70135 |
+| pbmc_T 0.1 / 0.3 / 0.5 | 0.92697 / 0.85419 / 0.81242 | 0.92786 / 0.85571 / 0.81301 | 0.92589 / 0.84819 / 0.80951 |
+| pbmc_T 1 / 2 / 5 | 0.71542 / 0.61799 / 0.49124 | 0.71584 / 0.61923 / 0.49205 | 0.71702 / 0.61759 / 0.48998 |
+| pbmc_cross 0.1 / 0.3 / 0.5 | 0.94415 / 0.88372 / 0.85452 | 0.94331 / 0.88448 / 0.85280 | 0.94301 / 0.88082 / 0.85363 |
+| pbmc_cross 1 / 2 / 5 | 0.77756 / 0.69110 / 0.57266 | 0.77777 / 0.69179 / 0.57337 | 0.77730 / 0.69009 / 0.57287 |
+| lymph 0.1 / 0.3 / 0.5 | 0.96283 / 0.91683 / 0.88893 | 0.96264 / 0.91679 / 0.88927 | 0.96212 / 0.91733 / 0.88881 |
+| lymph 1 / 2 / 5 | 0.84446 / 0.79160 / 0.70868 | 0.84481 / 0.79136 / 0.70854 | 0.84424 / 0.78897 / 0.70627 |
+
+Seconds, input graph 6 / others 20 against all 6: the same within 0.004 s up to r 2, +0.02 s at r 5 on the 58,000-
+and 67,000-cell graphs. Against all 6 it gains +3e-4 on average (lung_zoom r 0.3 +21, pbmc_T +4 to +15, pbmc_cross
+r 0.5 -17); against all 20 it is ahead on every large graph and 2-5e-4 behind on osp_sample below r 1. Kept:
+`max_sweeps` (6) is the input graph's cap, the aggregate levels have 20.
+
+## 13. Colouring on several threads (kept)
+
+Greedy colouring in priority order on several threads, giving the same colours as one thread: each vertex counts its
+earlier neighbours and is coloured once the last of them is. First with rounds (a barrier per round): PBMC68k level
+0 at four threads 0.016 -> 0.009 s (lymph 0.031 -> 0.015 s), but the first aggregate level 0.007 -> 0.012 s, its
+rounds being many and short. Then without rounds: the thread whose decrement makes a vertex ready colours it at once
+(its earlier neighbours' colours were written before their decrements, which it has acquired). Labels are identical
+at 1-16 threads (tests; `speed2.py`).

@@ -17,7 +17,7 @@ struct Params {
     double randomness = 0.01;   // refinement: P(join C) ~ exp(gain / randomness), gain in edge-weight units (igraph's beta)
     double tolerance = 1e-4;    // a level's local moving stops when a sweep gains less than tolerance (modularity units)
     double tolerance_drop = 10; // ... divided by this at each further level
-    int max_sweeps = 20;        // local-moving sweeps per level
+    int max_sweeps = 6;         // local-moving sweeps on the input graph (20 on the aggregate graphs)
     i32 serial_below = 2048;    // graphs with fewer vertices than this are moved one vertex at a time
     bool pin = true;            // pin one thread per CPU when threads == the caller's CPU count
 };

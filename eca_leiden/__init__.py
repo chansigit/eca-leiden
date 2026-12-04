@@ -47,7 +47,7 @@ def _graph(adjacency):
 
 
 def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads, randomness=0.01,
-           tolerance=1e-4, tolerance_drop=10.0, max_sweeps=20, serial_below=2048, pin_threads=True,
+           tolerance=1e-4, tolerance_drop=10.0, max_sweeps=6, serial_below=2048, pin_threads=True,
            return_stats=False):
     """Leiden communities of a symmetric weighted graph (scipy sparse; scanpy's obsp["connectivities"]).
 
@@ -56,6 +56,7 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
 
     n_iterations: full Leiden runs, each starting from the previous one's result (None: default_iterations).
     randomness: refinement randomness (igraph's beta), edge-weight units; 0 = always the best part.
+    max_sweeps: local-moving sweeps on the input graph (the aggregate graphs: up to 20).
     num_threads: required. Same seed, same labels, whatever the number of threads.
     """
     opt = _options(resolution, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
@@ -65,7 +66,7 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
 
 
 def leiden_many(adjacency, resolutions, *, n_iterations=None, seed=0, num_threads, randomness=0.01, tolerance=1e-4,
-                tolerance_drop=10.0, max_sweeps=20, serial_below=2048, pin_threads=True):
+                tolerance_drop=10.0, max_sweeps=6, serial_below=2048, pin_threads=True):
     """{resolution: labels} for several resolutions of one graph: the labels leiden() gives for each, computed
     side by side. The threads are shared out among the resolutions (one each when there are at least as many
     resolutions as threads), so they run at once; a single run uses many threads only partly (docs/experiments.md,
