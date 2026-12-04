@@ -93,8 +93,8 @@ GVE-Leiden as published (one iteration; threads race, so its result changes from
 | lymph node cross-sample (122,695), 0.5 | 1.087 / 0.500 / 0.300 | 3.691 | 8.900 | 0.811 / 0.267 / 0.169 |
 | lymph node cross-sample, 2 | 1.433 / 0.640 / 0.338 | 3.787 | 9.172 | 0.902 / 0.279 / 0.161 |
 
-On one thread eca-leiden takes 30-55 % of igraph's time (scanpy's: 12-16 %), and two or three iterations where GVE
-runs one; GVE's modularity on these graphs is lower (PBMC68k r 0.5 0.842-0.847 at 16 threads against 0.853, lymph
+On one thread eca-leiden takes 29-48 % of igraph's time on the four large graphs and 53-75 % on the two small ones
+(scanpy's: 12-16 %), running three iterations at r 2 where igraph runs two and GVE one; GVE's modularity on these graphs is lower (PBMC68k r 0.5 0.842-0.847 at 16 threads against 0.853, lymph
 r 2 0.777-0.779 against 0.794). Past 4-8 threads the gain flattens: the colour-by-colour steps meet at a barrier
 per colour, the largest community's refinement is one thread's job, and the threads share the community arrays
 across the socket link (docs/experiments.md, sections 14-19). Several resolutions at once: `leiden_many`
