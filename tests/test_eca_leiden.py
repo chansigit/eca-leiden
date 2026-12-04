@@ -108,3 +108,15 @@ def test_bad_input():
 
 def test_default_iterations():
     assert [el.default_iterations(r) for r in (0.1, 0.5, 0.99, 1.0, 2.0, 10.0)] == [2, 2, 2, 3, 3, 3]
+
+
+def test_leiden_many_is_leiden_one_by_one():
+    a = knn_graph(3000)
+    rs = [2.0, 0.3, 1.0, 0.3, 5.0]
+    for threads in (1, 3, 8):
+        many = el.leiden_many(a, rs, seed=4, num_threads=threads)
+        assert list(many) == [2.0, 0.3, 1.0, 5.0]
+        for r, lab in many.items():
+            assert (lab == el.leiden(a, r, seed=4, num_threads=1)).all()
+    with pytest.raises(ValueError):
+        el.leiden_many(a, [1.0, 0.0], num_threads=2)

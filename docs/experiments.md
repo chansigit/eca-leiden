@@ -188,3 +188,41 @@ Mean core seconds, two / three iterations (igraph): osp_sample 0.03 / 0.04 (0.07
 - A third iteration costs 25-35 % more time.
 
 So `default_iterations(r)` = 2 below r 1, 3 from r 1 on (owner: "小resolution两轮就够").
+
+## 10. A resolution sweep: several resolutions at once (`sweep.py`, `overhead.py`)
+
+Owner 2026-12-04: sweeps of many resolutions are common; can they be faster than one call per resolution? Twenty
+resolutions (0.1-2.0 by 0.1, default iterations, seed 0) on four CPUs of a dev node: one after another at four
+threads (pinned), against two at a time with two threads each and four at a time with one thread each (Python
+threads, each restricted to its own CPUs; the C++ call releases the GIL). Seconds for the twenty, two repeats:
+
+| graph | 1 x 4 threads | 2 x 2 threads | 4 x 1 thread | gain |
+|---|---|---|---|---|
+| osp_sample, 9,007 | 0.97 / 0.97 | 0.47 / 0.47 | 0.34 / 0.34 | 2.9x |
+| lung_zoom, 17,756 | 1.34 / 1.31 | 0.68 / 0.69 | 0.54 / 0.55 | 2.4x |
+| pbmc_cross, 67,573 | 6.27 / 6.08 | 4.01 / 3.88 | 3.61 / 3.53 | 1.7x |
+| lymph, 122,695 | 10.19 / 9.92 | 7.45 / 7.62 | 6.94 / 7.20 | 1.4x |
+
+The labels of every resolution are identical in all three ways (they do not depend on the number of threads). One
+run uses four threads only partly (pbmc_cross r 0.5: 0.53 s on one thread, 0.23 s on four), the more so the
+smaller the graph; separate runs share nothing and scale almost fully. The large graph gains least, likely because
+four runs share the memory bandwidth.
+
+The first version of this test left the threads unpinned: lung_zoom one after another took 3.0 s instead of 1.3 s,
+and a single call at four threads once took 0.94 s instead of 0.06 s (`overhead.py`), the stacked-threads effect
+eca-umap found. Outside the C++ call a call costs 0.003-0.017 s (input checks 0.008 s at 17,756 vertices, 0.019 s
+at 67,573), so checking the graph once per sweep saves little.
+
+`leiden_many` (kept; owner: do it): the graph is checked once, the threads are shared out among the resolutions
+(highest resolution first, as it runs more iterations), and with pinning each group of threads gets its own CPUs.
+`many.py`, four CPUs, the same twenty resolutions, against `leiden` one by one at four threads; labels identical:
+
+| graph | one by one | leiden_many |
+|---|---|---|
+| osp_sample | 0.96 s | 0.33 s |
+| lung_zoom | 1.31 s | 0.55 s |
+| pbmc_cross | 6.20 s | 3.36 s |
+| lymph | 10.58 s | 6.69 s |
+
+Starting a resolution from a neighbouring resolution's result (like iteration 2 starts from iteration 1) was not
+tried: a resolution's labels would then depend on which other resolutions the sweep holds (owner: not wanted).

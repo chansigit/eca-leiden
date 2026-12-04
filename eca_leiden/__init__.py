@@ -5,13 +5,16 @@
 The result depends on the seed, not on the number of threads.
 """
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import scipy.sparse as sp
 
 from . import _core
 
 __version__ = "0.1.0"
-__all__ = ["leiden", "quality", "default_iterations"]
+__all__ = ["leiden", "leiden_many", "quality", "default_iterations"]
 
 
 def default_iterations(resolution):
@@ -55,6 +58,45 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
     randomness: refinement randomness (igraph's beta), edge-weight units; 0 = always the best part.
     num_threads: required. Same seed, same labels, whatever the number of threads.
     """
+    opt = _options(resolution, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
+                   serial_below)
+    labels, stats = _run(_graph(adjacency), resolution, int(num_threads), bool(pin_threads), opt)
+    return (labels, dict(zip(("levels", "sweeps", "seconds"), stats))) if return_stats else labels
+
+
+def leiden_many(adjacency, resolutions, *, n_iterations=None, seed=0, num_threads, randomness=0.01, tolerance=1e-4,
+                tolerance_drop=10.0, max_sweeps=20, serial_below=2048, pin_threads=True):
+    """{resolution: labels} for several resolutions of one graph: the labels leiden() gives for each, computed
+    side by side. The threads are shared out among the resolutions (one each when there are at least as many
+    resolutions as threads), so they run at once; a single run uses many threads only partly (docs/experiments.md,
+    section 10). With pinning (num_threads == the caller's CPUs) each group of threads gets its own CPUs.
+    Memory: one run's working arrays (about 150 bytes per vertex) per resolution running at once."""
+    rs = [float(r) for r in resolutions]
+    opts = {r: _options(r, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
+                        serial_below) for r in rs}
+    g = _graph(adjacency)
+    T = int(num_threads)
+    k = max(1, min(len(set(rs)), T))
+    sizes = [T // k + (i < T % k) for i in range(k)]
+    cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+    pin = bool(pin_threads) and len(cpus) == T
+    todo = iter(sorted(set(rs), reverse=True))  # higher resolutions run more iterations: start them first
+    out = {}
+
+    def work(i):
+        if pin:  # this thread only (Linux): the run pins its threads inside these CPUs
+            os.sched_setaffinity(0, cpus[sum(sizes[:i]):sum(sizes[:i + 1])])
+        for r in todo:  # next() on a shared iterator is atomic under the GIL
+            out[r] = _run(g, r, sizes[i], pin, opts[r])[0]
+
+    with ThreadPoolExecutor(k) as ex:
+        for f in [ex.submit(work, i) for i in range(k)]:
+            f.result()
+    return {r: out[r] for r in rs}
+
+
+def _options(resolution, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
+             serial_below):
     if not resolution > 0:
         raise ValueError("resolution must be > 0")
     if int(num_threads) < 1:
@@ -62,11 +104,15 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
     it = default_iterations(resolution) if n_iterations is None else int(n_iterations)
     if it < 1:
         raise ValueError("n_iterations must be >= 1")
-    ptr, idx, w, n = _graph(adjacency)
-    labels, stats = _core.run(ptr, idx, w, n, float(resolution), it, int(seed) & (2**64 - 1), int(num_threads),
-                              float(randomness), float(tolerance), float(tolerance_drop), int(max_sweeps),
-                              int(serial_below), bool(pin_threads))
-    return (labels, dict(zip(("levels", "sweeps", "seconds"), stats))) if return_stats else labels
+    return (it, int(seed) & (2**64 - 1), float(randomness), float(tolerance), float(tolerance_drop), int(max_sweeps),
+            int(serial_below))
+
+
+def _run(g, resolution, threads, pin, opt):
+    it, seed, randomness, tolerance, tolerance_drop, max_sweeps, serial_below = opt
+    ptr, idx, w, n = g
+    return _core.run(ptr, idx, w, n, float(resolution), it, seed, threads, randomness, tolerance, tolerance_drop,
+                     max_sweeps, serial_below, pin)
 
 
 def quality(adjacency, labels, resolution=1.0):
