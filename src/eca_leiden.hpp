@@ -31,6 +31,11 @@ struct Stats {
 template <class W>
 Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out);
 
+// Input check, on threads: 0 fine, 4 an index out of [0, n), 3 a weight not finite, 2 a negative weight, 1 not
+// symmetric (an edge whose mirror is missing or has another weight). Rows sorted, no duplicates.
+template <class W>
+int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads);
+
 // (1 / 2m) sum_ij (A_ij - resolution k_i k_j / 2m) [c_i == c_j]; labels in [0, n).
 template <class W>
 double quality(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* labels, double resolution);

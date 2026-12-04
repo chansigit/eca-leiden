@@ -24,6 +24,7 @@ cdef extern from "eca_leiden.hpp" namespace "el":
         double seconds
 
     Stats leiden[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, const Params& p, int32_t* out) nogil
+    int check[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, int threads) nogil
     double quality[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, const int32_t* labels,
                       double resolution) nogil
 
@@ -77,3 +78,21 @@ def score(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, const in
             q = quality[double](n, &ptr[0], &idx[0] if idx.shape[0] else NULL, &wd[0] if wd.shape[0] else NULL,
                                 &labels[0], resolution)
     return q
+
+
+def verify(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, int threads):
+    """0 fine; 4 an index out of range, 3 a weight not finite, 2 a negative weight, 1 not symmetric."""
+    cdef const float[::1] wf
+    cdef const double[::1] wd
+    cdef int bad
+    if n == 0 or idx.shape[0] == 0:
+        return 0
+    if w.dtype == np.float32:
+        wf = w
+        with nogil:
+            bad = check[float](n, &ptr[0], &idx[0], &wf[0], threads)
+    else:
+        wd = w
+        with nogil:
+            bad = check[double](n, &ptr[0], &idx[0], &wd[0], threads)
+    return bad

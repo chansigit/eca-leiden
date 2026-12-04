@@ -23,8 +23,13 @@ def default_iterations(resolution):
     return 2 if resolution < 1 else 3
 
 
-def _graph(adjacency):
-    """(indptr int64, indices int32, data float32/float64, n) of a square, symmetric, finite, non-negative matrix."""
+_BAD = {4: "adjacency has indices out of range", 3: "adjacency has non-finite weights",
+        2: "adjacency has negative weights", 1: "adjacency must be symmetric"}
+
+
+def _graph(adjacency, threads=1):
+    """(indptr int64, indices int32, data float32/float64, n) of a square, symmetric, finite, non-negative matrix;
+    checked in C++ on `threads` (scipy's a != a.T took 0.05-0.11 s on one thread for 1.6-2.8 million edges)."""
     a = adjacency if sp.issparse(adjacency) else sp.csr_matrix(adjacency)
     a = sp.csr_matrix(a)
     if a.shape[0] != a.shape[1]:
@@ -36,14 +41,12 @@ def _graph(adjacency):
         a.sum_duplicates()
     if a.dtype not in (np.float32, np.float64):
         a = a.astype(np.float64)
-    if not np.isfinite(a.data).all():
-        raise ValueError("adjacency has non-finite weights")
-    if (a.data < 0).any():
-        raise ValueError("adjacency has negative weights")
-    if (a != a.T).nnz:
-        raise ValueError("adjacency must be symmetric")
-    return (np.ascontiguousarray(a.indptr, dtype=np.int64), np.ascontiguousarray(a.indices, dtype=np.int32),
-            np.ascontiguousarray(a.data), a.shape[0])
+    g = (np.ascontiguousarray(a.indptr, dtype=np.int64), np.ascontiguousarray(a.indices, dtype=np.int32),
+         np.ascontiguousarray(a.data), a.shape[0])
+    bad = _core.verify(*g, int(threads))
+    if bad:
+        raise ValueError(_BAD[bad])
+    return g
 
 
 def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads, randomness=0.01,
@@ -61,7 +64,7 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
     """
     opt = _options(resolution, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
                    serial_below)
-    labels, stats = _run(_graph(adjacency), resolution, int(num_threads), bool(pin_threads), opt)
+    labels, stats = _run(_graph(adjacency, num_threads), resolution, int(num_threads), bool(pin_threads), opt)
     return (labels, dict(zip(("levels", "sweeps", "seconds"), stats))) if return_stats else labels
 
 
@@ -75,7 +78,7 @@ def leiden_many(adjacency, resolutions, *, n_iterations=None, seed=0, num_thread
     rs = [float(r) for r in resolutions]
     opts = {r: _options(r, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
                         serial_below) for r in rs}
-    g = _graph(adjacency)
+    g = _graph(adjacency, num_threads)
     T = int(num_threads)
     k = max(1, min(len(set(rs)), T))
     sizes = [T // k + (i < T % k) for i in range(k)]

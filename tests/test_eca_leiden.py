@@ -91,15 +91,23 @@ def test_bad_input():
     a = ring_of_cliques()
     with pytest.raises(ValueError):
         el.leiden(sp.csr_matrix(np.ones((3, 4))), num_threads=1)
-    with pytest.raises(ValueError):
-        el.leiden(sp.triu(a).tocsr(), num_threads=1)
-    b = a.copy()
-    b.data[0] = -1
-    with pytest.raises(ValueError):
-        el.leiden(b, num_threads=1)
-    b.data[0] = np.nan
-    with pytest.raises(ValueError):
-        el.leiden(b, num_threads=1)
+    for T in (1, 4):
+        with pytest.raises(ValueError, match="symmetric"):
+            el.leiden(sp.triu(a).tocsr(), num_threads=T)
+        b = a.copy()
+        b.data[0] *= 2  # the mirror edge keeps its weight
+        with pytest.raises(ValueError, match="symmetric"):
+            el.leiden(b, num_threads=T)
+        b.data[0] = -1
+        with pytest.raises(ValueError, match="negative"):
+            el.leiden(b, num_threads=T)
+        b.data[0] = np.nan
+        with pytest.raises(ValueError, match="non-finite"):
+            el.leiden(b, num_threads=T)
+        b = a.copy()
+        b.indices[0] = a.shape[0] + 5
+        with pytest.raises(ValueError, match="out of range"):
+            el.leiden(sp.csr_matrix((b.data, b.indices, b.indptr), shape=a.shape), num_threads=T)
     with pytest.raises(ValueError):
         el.leiden(a, 0.0, num_threads=1)
     with pytest.raises(TypeError):

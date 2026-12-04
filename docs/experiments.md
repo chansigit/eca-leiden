@@ -357,3 +357,72 @@ measured separately: PBMC68k r 0.5 T16 0.300 -> 0.261, lymph r 2 T16 0.476 -> 0.
 
 (2) alone was within noise (PBMC68k r 0.5 T16 0.262 with it, 0.261 without); (3) gave most of the rest (aggregate at
 level 0, 16 threads, 0.022 -> 0.006 s). What is left at 16 threads is mostly refine's largest community.
+
+## 15. Refinement by colour classes (dropped) (`rbq.py` -> `rbq-1.tsv`, `rbsum.py`, `phases.py`)
+
+To take the largest community off one thread: refinement over the whole graph one colour class at a time (the move
+step's colouring), each class deciding against the state at its start and then applying (same-colour vertices are
+not adjacent, so none joins a part another is leaving), part totals in fixed point added atomically, each vertex's
+random number by name. Labels were the same at 1, 4 and 16 threads. Against refinement per community (seeds 0-4,
+default iterations, four threads, six graphs, r 0.1-10, 48 rows): mean RB -0.4e-4 (from -18.6e-4, lung_zoom r 0.3,
+below igraph's five-seed range but inside its spread over 20 seeds, section 17, to +20.8e-4). It was not faster: refine at four threads PBMC68k r 0.5 0.087 -> 0.130 s, lymph
+r 0.5 0.137 -> 0.194 s; at 16 threads 0.078 -> 0.079 s and 0.099 -> 0.110 s; the whole call 5-20 % slower at four
+threads. A class-by-class pass scales no better than the per-community tasks, and it costs barriers and a second
+scan of each moving vertex's edges.
+
+## 16. One socket or two (`numa.py`)
+
+This node's 16 CPUs are 12 on one socket (0, 2, .., 22) and 4 on the other (1, 3, 5, 7), so "the first T CPUs" in
+sections 11-15 spans both sockets from T = 2 on. Same build, best of 3 seconds:
+
+| graph, r | 4 one / two sockets | 8 one / two sockets | 12 one socket | 16 (12 + 4) |
+|---|---|---|---|---|
+| pbmc_cross 0.5 | 0.253 / 0.321 | 0.206 / 0.252 | 0.212 | 0.232 |
+| pbmc_cross 2 | 0.336 / 0.431 | 0.261 / 0.318 | 0.245 | 0.272 |
+| lymph 0.5 | 0.423 / 0.547 | 0.339 / 0.397 | 0.314 | 0.346 |
+| lymph 2 | 0.549 / 0.709 | 0.399 / 0.476 | 0.405 | 0.379 |
+
+The same threads on one socket are 20-25 % faster: the community arrays and totals the threads share cross the
+socket link. On one socket a call still stops gaining past about 8 threads (PBMC68k r 0.5 on one thread 0.53 s:
+2.1x at 4, 2.6x at 8). The serial parts bound it: colouring (0.040 s of the call on any number of threads), the
+largest community's refinement, the bookkeeping outside the phases (about 0.01 s).
+
+## 17. Colouring in vertex order (kept) (`rbq.py` -> `col-1.tsv`, `rbsum.py`, `lz.py`)
+
+After sections 13-16 colouring was the largest serial step (PBMC68k r 0.5: 0.040 s of the call on any number of
+threads, lymph 0.068 s). It visited the vertices in an order from the seed, so each row of the graph was a random
+memory access. Now it colours in vertex order (rows in memory order) and the seed puts the colour classes in order
+instead (the order the local moving visits them). Colour time: PBMC68k r 0.5 0.040 -> 0.018 s, r 2 0.050 -> 0.024
+s, lymph r 0.5 0.068 -> 0.029 s, r 2 0.086 -> 0.038 s. Labels change; the same at 1, 4 and 16 threads.
+
+Quality against the seed-order colouring (seeds 0-4, default iterations, four threads, six graphs, r 0.1-10, 48
+rows): mean RB +1.0e-4, from -20.2e-4 (pbmc_T r 3) to +84.3e-4 (osp_sample r 0.5), seed noise both ways; four-thread
+seconds 5-14 % lower. One row fell below igraph's five-seed range (lung_zoom r 0.3, -18.7e-4; section 15 too), so
+lung_zoom at r 0.1/0.3/0.5 got 20 seeds each (mean RB, its standard deviation over seeds in 1e-4):
+
+| r | igraph (2 iterations) | seed-order colouring | vertex-order colouring |
+|---|---|---|---|
+| 0.1 | 0.96236 (1.7) | 0.96230 (3.0) | 0.96231 (3.4) |
+| 0.3 | 0.90874 (15.7) | 0.90789 (17.7) | 0.90799 (17.8) |
+| 0.5 | 0.87708 (14.7) | 0.87686 (20.4) | 0.87750 (18.7) |
+
+Inside igraph's spread at all three: five seeds made its range look narrower than it is.
+
+## 18. Input check in C++ on the call's threads (kept)
+
+The Python wrapper checked symmetry with scipy's `a != a.T`, on one thread, at every call: 0.047 s for PBMC68k's
+1.6 million edges and 0.112 s for lymph's 2.8 million, a fifth to a third of a 16-thread call, outside the time
+the C++ code reports. The check (index range, finite, non-negative, every edge's mirror present with the same
+weight, by binary search in the sorted rows) is now one C++ pass on the call's threads; leiden_many runs it once.
+
+Whole-call wall seconds (`abw.py`, best of 3, threads pinned to this node's first T CPUs; start = section 12's
+code, then section 14, then sections 17-18):
+
+| graph, r | T1 | T4 start / 14 / now | T8 start / 14 / now | T16 start / 14 / now |
+|---|---|---|---|---|
+| pbmc_cross 0.5 | 0.61 | 0.447 / 0.404 / 0.344 | 0.384 / 0.323 / 0.256 | 0.399 / 0.344 / 0.238 |
+| pbmc_cross 2 | 0.83-0.86 | 0.528 / 0.450 / 0.389 | 0.441 / 0.376 / 0.301 | 0.433 / 0.358 / 0.255 |
+| lymph 0.5 | 1.20-1.22 | 0.688 / 0.617 / 0.509 | 0.587 / 0.515 / 0.374 | 0.522 / 0.460 / 0.308 |
+| lymph 2 | 1.52-1.54 | 0.856 / 0.753 / 0.636 | 0.675 / 0.597 / 0.459 | 0.592 / 0.508 / 0.346 |
+| lung_cross 0.5 | 0.37-0.38 | 0.225 / 0.214 / 0.182 | 0.184 / 0.177 / 0.140 | 0.168 / 0.159 / 0.116 |
+| lung_cross 2 | 0.47-0.48 | 0.276 / 0.257 / 0.227 | 0.228 / 0.214 / 0.178 | 0.191 / 0.184 / 0.142 |

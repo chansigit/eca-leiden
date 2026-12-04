@@ -190,21 +190,20 @@ struct Scratch {
 };
 
 // ---- colouring ----------------------------------------------------------------------------------------------------
-// Greedy, one vertex at a time in the order of priorities from the seed: each takes the smallest colour none of its
-// neighbours has. One pass over the edges, on one thread: Jones-Plassmann's parallel rounds took 80 to 270 rounds
-// and 40 % of a run, and the same colouring on several threads without rounds was slower than one thread
-// (docs/experiments.md, sections 1 and 13). order = vertices by colour, then by id.
+// Greedy in vertex order: each takes the smallest colour none of its neighbours has; then the classes are put in an
+// order from the seed (the order the local moving visits them). One pass over the edges in memory order, on one
+// thread: Jones-Plassmann's parallel rounds took 80 to 270 rounds and 40 % of a run, the same colouring on several
+// threads without rounds was slower than one thread, and colouring in an order from the seed (random access) took
+// twice as long for the same quality (docs/experiments.md, sections 1, 13 and 17). order = vertices by class, then
+// by id.
 template <class W>
 i32 colour(const G<W>& g, u64 key, std::vector<i32>& col, std::vector<i32>& order, std::vector<i64>& cstart,
            Scratch& s) {
     const i32 n = g.n;
-    std::vector<std::pair<u64, i32>> pri(n);
-    for (i32 u = 0; u < n; ++u) pri[u] = {mix(key ^ (u64)u), u};
-    std::sort(pri.begin(), pri.end());
     std::fill(col.begin(), col.begin() + n, -1);
     std::fill(s.mark.begin(), s.mark.begin() + n + 1, -1);  // mark[c] == u: a neighbour of u has colour c
     i32 ncol = 0;
-    for (const auto& [x, u] : pri) {
+    for (i32 u = 0; u < n; ++u) {
         for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
             const i32 v = g.idx[e];
             if (col[v] >= 0) s.mark[col[v]] = u;
@@ -214,6 +213,12 @@ i32 colour(const G<W>& g, u64 key, std::vector<i32>& col, std::vector<i32>& orde
         col[u] = c;
         ncol = std::max(ncol, c + 1);
     }
+    std::vector<std::pair<u64, i32>> cp(ncol);  // the classes in an order from the seed
+    for (i32 c = 0; c < ncol; ++c) cp[c] = {mix(key ^ (u64)c), c};
+    std::sort(cp.begin(), cp.end());
+    std::vector<i32> rank(ncol);
+    for (i32 c = 0; c < ncol; ++c) rank[cp[c].second] = c;
+    for (i32 u = 0; u < n; ++u) col[u] = rank[col[u]];
     cstart.assign((size_t)ncol + 1, 0);
     for (i32 u = 0; u < n; ++u) ++cstart[col[u] + 1];
     for (i32 c = 0; c < ncol; ++c) cstart[c + 1] += cstart[c];
@@ -730,6 +735,36 @@ double quality(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* lab
     return q / two_m;
 }
 
+template <class W>
+int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads) {
+    const int T = std::max(1, threads);
+    const Pin pin(T);
+    int bad = 0;
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(team(T)) if (T > 1) reduction(max : bad)
+    for (i32 u = 0; u < n; ++u)
+        for (i64 e = ptr[u]; e < ptr[u + 1]; ++e) {
+            const i32 v = idx[e];
+            const double x = (double)w[e];
+            int b = 0;
+            if (v < 0 || v >= n)
+                b = 4;
+            else if (!std::isfinite(x))
+                b = 3;
+            else if (x < 0)
+                b = 2;
+            else if (v != u) {
+                const i32* row = idx + ptr[v];
+                const i32* end = idx + ptr[v + 1];
+                const i32* f = std::lower_bound(row, end, u);
+                if (f == end || *f != u || w[ptr[v] + (f - row)] != w[e]) b = 1;
+            }
+            bad = std::max(bad, b);
+        }
+    return bad;
+}
+
+template int check<float>(i32, const i64*, const i32*, const float*, int);
+template int check<double>(i32, const i64*, const i32*, const double*, int);
 template Stats leiden<float>(i32, const i64*, const i32*, const float*, const Params&, i32*);
 template Stats leiden<double>(i32, const i64*, const i32*, const double*, const Params&, i32*);
 template double quality<float>(i32, const i64*, const i32*, const float*, const i32*, double);
