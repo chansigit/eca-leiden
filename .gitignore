@@ -1,0 +1,5 @@
+build/
+*.so
+eca_leiden/_core.cpp
+__pycache__/
+*.egg-info/

@@ -1,0 +1,106 @@
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from scipy.spatial import cKDTree
+
+import eca_leiden as el
+
+
+def ring_of_cliques(cliques=12, size=6):
+    """cliques of `size` vertices, clique i joined to clique i+1 by one edge."""
+    rows, cols = [], []
+    for c in range(cliques):
+        b = c * size
+        for i in range(size):
+            for j in range(i + 1, size):
+                rows.append(b + i), cols.append(b + j)
+        rows.append(b), cols.append(((c + 1) % cliques) * size + 1)
+    n = cliques * size
+    a = sp.coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n)).tocsr()
+    return (a + a.T).tocsr()
+
+
+def knn_graph(n=3000, k=10, seed=0):
+    """A symmetric weighted kNN graph of a Gaussian mixture (weights exp(-d), max of the two directions)."""
+    rng = np.random.default_rng(seed)
+    x = rng.normal(scale=5, size=(8, 10))[rng.integers(0, 8, n)] + rng.normal(size=(n, 10))
+    d, i = cKDTree(x).query(x, k + 1)
+    a = sp.csr_matrix((np.exp(-d[:, 1:]).ravel(), i[:, 1:].ravel(), np.arange(0, n * k + 1, k)), shape=(n, n))
+    return a.maximum(a.T).tocsr().astype(np.float32)
+
+
+def test_ring_of_cliques():
+    a = ring_of_cliques()
+    lab = el.leiden(a, 1.0, num_threads=2)
+    assert lab.max() + 1 == 12
+    assert all(len(set(lab[c * 6 : (c + 1) * 6])) == 1 for c in range(12))
+
+
+def test_labels_by_size_and_dtype():
+    a = knn_graph(800)
+    lab = el.leiden(a, 1.0, num_threads=1)
+    assert lab.dtype == np.int32 and lab.shape == (800,)
+    sizes = np.bincount(lab)
+    assert (np.diff(sizes) <= 0).all()
+
+
+@pytest.mark.parametrize("serial_below", [0, 2048])
+def test_same_labels_for_any_thread_count(serial_below):
+    a = knn_graph()
+    for r in (0.5, 2.0):
+        ref = el.leiden(a, r, seed=3, num_threads=1, serial_below=serial_below)
+        for t in (2, 3, 4):
+            assert np.array_equal(el.leiden(a, r, seed=3, num_threads=t, serial_below=serial_below), ref)
+
+
+def test_quality_matches_igraph():
+    ig = pytest.importorskip("igraph")
+    a = knn_graph(1500)
+    lab = el.leiden(a, 1.5, num_threads=2)
+    u = sp.triu(a).tocoo()
+    g = ig.Graph(n=a.shape[0], edges=list(zip(u.row.tolist(), u.col.tolist())))
+    want = g.modularity(lab.tolist(), weights=u.data.astype(float).tolist(), resolution=1.5)
+    assert abs(el.quality(a, lab, 1.5) - want) < 1e-6
+
+
+def test_quality_against_igraph_leiden():
+    """At least igraph's two-iteration Leiden's quality, within its own seed spread."""
+    ig = pytest.importorskip("igraph")
+    import random
+
+    a = knn_graph(3000)
+    u = sp.triu(a).tocoo()
+    g = ig.Graph(n=a.shape[0], edges=list(zip(u.row.tolist(), u.col.tolist())))
+    g.es["weight"] = u.data.astype(float).tolist()
+    for r in (0.5, 1.0, 3.0):
+        q = []
+        for s in range(3):
+            ig.set_random_number_generator(random.Random(s))
+            p = g.community_leiden(objective_function="modularity", weights="weight", resolution=r, beta=0.01, n_iterations=2)
+            q.append(g.modularity(p.membership, weights="weight", resolution=r))
+        ours = el.quality(a, el.leiden(a, r, num_threads=2), r)
+        assert ours >= min(q) - 0.002, (r, ours, q)
+
+
+def test_edgeless_and_empty():
+    assert np.array_equal(el.leiden(sp.csr_matrix((5, 5)), num_threads=1), np.arange(5))
+    assert el.leiden(sp.csr_matrix((0, 0)), num_threads=1).shape == (0,)
+
+
+def test_bad_input():
+    a = ring_of_cliques()
+    with pytest.raises(ValueError):
+        el.leiden(sp.csr_matrix(np.ones((3, 4))), num_threads=1)
+    with pytest.raises(ValueError):
+        el.leiden(sp.triu(a).tocsr(), num_threads=1)
+    b = a.copy()
+    b.data[0] = -1
+    with pytest.raises(ValueError):
+        el.leiden(b, num_threads=1)
+    b.data[0] = np.nan
+    with pytest.raises(ValueError):
+        el.leiden(b, num_threads=1)
+    with pytest.raises(ValueError):
+        el.leiden(a, 0.0, num_threads=1)
+    with pytest.raises(TypeError):
+        el.leiden(a)  # num_threads is required

@@ -1,0 +1,38 @@
+// eca-leiden: the Leiden algorithm (Traag, Waltman & van Eck 2019) for modularity with a resolution parameter
+// (Reichardt-Bornholdt), multithreaded, whose result depends on the seed and not on the number of threads.
+#pragma once
+#include <cstdint>
+
+namespace el {
+
+using i32 = std::int32_t;
+using i64 = std::int64_t;
+using u64 = std::uint64_t;
+
+struct Params {
+    double resolution = 1.0;
+    int iterations = 2;         // full Leiden runs, each starting from the previous one's partition (igraph's n_iterations)
+    u64 seed = 0;
+    int threads = 1;
+    double randomness = 0.01;   // refinement: P(join C) ~ exp(gain / randomness), gain in edge-weight units (igraph's beta)
+    double tolerance = 1e-2;    // a level's local moving stops when a sweep gains less than tolerance (modularity units)
+    double tolerance_drop = 10; // ... divided by this at each further level
+    int max_sweeps = 20;        // local-moving sweeps per level
+    i32 serial_below = 2048;    // graphs with fewer vertices than this are moved one vertex at a time
+    bool pin = true;            // pin one thread per CPU when threads == the caller's CPU count
+};
+
+struct Stats {
+    int levels = 0, sweeps = 0;
+    double seconds = 0;
+};
+
+// n vertices, symmetric CSR (ptr: n+1 offsets, idx, w >= 0). out: n labels, 0 = largest community.
+template <class W>
+Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out);
+
+// (1 / 2m) sum_ij (A_ij - resolution k_i k_j / 2m) [c_i == c_j]; labels in [0, n).
+template <class W>
+double quality(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* labels, double resolution);
+
+}  // namespace el
