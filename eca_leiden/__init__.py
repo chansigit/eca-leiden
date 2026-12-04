@@ -15,8 +15,9 @@ __all__ = ["leiden", "quality", "default_iterations"]
 
 
 def default_iterations(resolution):
-    """Full Leiden runs for a resolution when n_iterations is None (docs/experiments.md, "Iterations")."""
-    return 2
+    """Full Leiden runs for a resolution when n_iterations is None: 2 below resolution 1, 3 from 1 on
+    (docs/experiments.md, section 9: a third run adds 0.001-0.003 from r 1 on, next to nothing below)."""
+    return 2 if resolution < 1 else 3
 
 
 def _graph(adjacency):
@@ -43,7 +44,7 @@ def _graph(adjacency):
 
 
 def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads, randomness=0.01,
-           tolerance=1e-2, tolerance_drop=10.0, max_sweeps=20, serial_below=2048, pin_threads=True,
+           tolerance=1e-4, tolerance_drop=10.0, max_sweeps=20, serial_below=2048, pin_threads=True,
            return_stats=False):
     """Leiden communities of a symmetric weighted graph (scipy sparse; scanpy's obsp["connectivities"]).
 

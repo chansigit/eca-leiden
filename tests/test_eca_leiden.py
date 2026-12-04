@@ -104,3 +104,7 @@ def test_bad_input():
         el.leiden(a, 0.0, num_threads=1)
     with pytest.raises(TypeError):
         el.leiden(a)  # num_threads is required
+
+
+def test_default_iterations():
+    assert [el.default_iterations(r) for r in (0.1, 0.5, 0.99, 1.0, 2.0, 10.0)] == [2, 2, 2, 3, 3, 3]

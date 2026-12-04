@@ -177,18 +177,15 @@ i32 colour(const G<W>& g, u64 key, std::vector<i32>& col, std::vector<i32>& orde
     for (i32 u = 0; u < n; ++u) pri[u] = {mix(key ^ (u64)u), u};
     std::sort(pri.begin(), pri.end());
     std::fill(col.begin(), col.begin() + n, -1);
+    std::fill(s.mark.begin(), s.mark.begin() + n + 1, -1);  // mark[c] == u: a neighbour of u has colour c
     i32 ncol = 0;
     for (const auto& [x, u] : pri) {
         for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
             const i32 v = g.idx[e];
-            if (v != u && col[v] >= 0) s.mark[col[v]] = u;
+            if (col[v] >= 0) s.mark[col[v]] = u;
         }
         i32 c = 0;
         while (s.mark[c] == u) ++c;
-        for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
-            const i32 v = g.idx[e];
-            if (v != u && col[v] >= 0) s.mark[col[v]] = -1;
-        }
         col[u] = c;
         ncol = std::max(ncol, c + 1);
     }
@@ -538,7 +535,8 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
         for (int t = 0; t < T; ++t) sc[t].init(n);  // each thread touches its own arrays first
         std::vector<i32> com(n), tgt(n), col(n), order(n), P(n), R(n), size(n), newid(n), map(n), init(n),
             mem(n), ren, comms;
-        std::vector<i64> K(n), cstart, off, kf, kf_next;
+        std::vector<i64> K(n), cstart, cstart0, off, kf, kf_next;
+        std::vector<i32> order0;
         std::vector<char> aff(n), seen;
         std::vector<double> gv(n), Kr(n), cext(n);
         Level lv[2];
@@ -553,14 +551,25 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
                 const i32 nl = g.n;
                 const double tl = now();
                 const bool serial = nl < p.serial_below;
-                const u64 key = name(p.seed, (u64)it, (u64)lvl, COLOUR);
+                const u64 key = name(p.seed, lvl ? (u64)it : 0, (u64)lvl, COLOUR);  // level 0: the same every iteration
                 i32 ncol = 1;
-                if (serial) {
-                    std::iota(order.begin(), order.begin() + nl, 0);
-                    std::sort(order.begin(), order.begin() + nl, [key](i32 a, i32 b) { return mix(key ^ (u64)a) < mix(key ^ (u64)b); });
-                    cstart.assign({0, (i64)nl});
-                } else
-                    ncol = colour(g, key, col, order, cstart, sc[0]);
+                if (lvl == 0 && !cstart0.empty()) {
+                    std::copy(order0.begin(), order0.end(), order.begin());
+                    cstart = cstart0;
+                    ncol = (i32)cstart.size() - 1;
+                } else {
+                    if (serial) {
+                        std::iota(order.begin(), order.begin() + nl, 0);
+                        std::sort(order.begin(), order.begin() + nl,
+                                  [key](i32 a, i32 b) { return mix(key ^ (u64)a) < mix(key ^ (u64)b); });
+                        cstart.assign({0, (i64)nl});
+                    } else
+                        ncol = colour(g, key, col, order, cstart, sc[0]);
+                    if (lvl == 0) {
+                        order0.assign(order.begin(), order.begin() + nl);
+                        cstart0 = cstart;
+                    }
+                }
                 const double tc = now();
                 std::fill(K.begin(), K.begin() + nl, 0);
                 for (i32 u = 0; u < nl; ++u) K[com[u]] += kf[u];
