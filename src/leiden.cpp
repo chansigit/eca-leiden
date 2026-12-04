@@ -339,6 +339,7 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
     };
     i64 moved = 0, sum = 0;
     bool stop = false;
+    double tsw = verbosity() > 1 ? now() : 0;
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Scratch& s = sc[omp_get_thread_num()];
@@ -374,8 +375,12 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
             {
                 ++sweeps;
                 stop = moved == 0 || (double)sum * inv_s <= tol;
-                if (verbosity() > 1)
-                    std::fprintf(stderr, "  sweep %d: %lld moved, gain %.4g (tol %.4g)\n", sweeps, (long long)moved, (double)sum * inv_s, tol);
+                if (verbosity() > 1) {
+                    const double t = now();
+                    std::fprintf(stderr, "  sweep %d: %lld to revisit, %lld moved, gain %.4g (tol %.4g), %.4fs\n", sweeps,
+                                 (long long)total, (long long)moved, (double)sum * inv_s, tol, t - tsw);
+                    tsw = t;
+                }
                 moved = 0;
                 sum = 0;
             }

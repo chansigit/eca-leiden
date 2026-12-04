@@ -426,3 +426,25 @@ code, then section 14, then sections 17-18):
 | lymph 2 | 1.52-1.54 | 0.856 / 0.753 / 0.636 | 0.675 / 0.597 / 0.459 | 0.592 / 0.508 / 0.346 |
 | lung_cross 0.5 | 0.37-0.38 | 0.225 / 0.214 / 0.182 | 0.184 / 0.177 / 0.140 | 0.168 / 0.159 / 0.116 |
 | lung_cross 2 | 0.47-0.48 | 0.276 / 0.257 / 0.227 | 0.228 / 0.214 / 0.178 | 0.191 / 0.184 / 0.142 |
+
+## 19. The first aggregate level converges slowly; serial_below (unchanged)
+
+`ECA_LEIDEN_VERBOSE=2` now prints each sweep's vertices to revisit and its seconds. On PBMC68k r 0.5 the first
+aggregate level (21,795 vertices, 1.09 million edges, 27 colours) is the largest single cost on 16 threads (0.067 s
+of about 0.21, its local moving 0.047 s against 0.072 s on one thread): it runs all 20 sweeps, the later ones
+revisiting 900-2,000 vertices and moving 60-400, a few microseconds of work per colour against two barriers. The
+quality computed after each sweep (temporary code) rises by twice the reported gain every sweep, 368,565 after sweep
+7 to 385,165 after sweep 20 (edge-weight units, both directions): the moves are real, not vertices going back and
+forth, so fewer sweeps would lose quality (as section 12 found).
+
+Moving such a level one vertex at a time instead (`serial_below` above its size), best of 3 seconds, mean RB of seeds
+0-4 at 16 threads:
+
+| graph, r | serial_below 2048: T1 / T4 / T16, RB | 8192 | 32768 |
+|---|---|---|---|
+| pbmc_cross 0.5 | 0.522 / 0.292 / 0.246, 0.85422 | 0.520 / 0.285 / 0.201, 0.85423 | 0.508 / 0.302 / 0.246, 0.85387 |
+| pbmc_cross 2 | 0.712 / 0.358 / 0.245, 0.69196 | 0.714 / 0.353 / 0.236, 0.69199 | 0.721 / 0.418 / 0.318, 0.69186 |
+| lymph 0.5 | 1.018 / 0.457 / 0.295, 0.88849 | 1.028 / 0.458 / 0.283, 0.88849 | 1.037 / 0.479 / 0.282, 0.88944 |
+| lymph 2 | 1.365 / 0.621 / 0.326, 0.79145 | 1.370 / 0.624 / 0.328, 0.79145 | 1.375 / 0.618 / 0.326, 0.79182 |
+
+No consistent gain; 2048 stays.
