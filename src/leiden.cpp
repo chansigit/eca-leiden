@@ -94,6 +94,7 @@ enum : u64 { COLOUR = 1, REFINE = 2 };
 // Sweeps per level above the input graph's (Params::max_sweeps): communities merging there move as whole vertices,
 // and cutting them short costs quality on small graphs (docs/experiments.md, section 12)
 constexpr int UPPER_SWEEPS = 20;
+constexpr i64 SMALL_SWEEP = 1024;  // fewer vertices to revisit than this: the sweep runs on one thread
 
 struct Seq {  // splitmix64 sequence: one per community being refined
     u64 s;
@@ -136,11 +137,31 @@ struct G {
     const W* w;
 };
 
+// A vector whose resize leaves new elements unset: the big edge arrays are first written by the threads that fill
+// them, in parallel, instead of being zeroed (and faulted in) by one thread
+template <class T>
+struct NoInit : std::allocator<T> {
+    template <class U>
+    struct rebind {
+        using other = NoInit<U>;
+    };
+    template <class U>
+    void construct(U* p) noexcept {
+        ::new ((void*)p) U;
+    }
+    template <class U, class... A>
+    void construct(U* p, A&&... a) {
+        ::new ((void*)p) U(std::forward<A>(a)...);
+    }
+};
+template <class T>
+using Buf = std::vector<T, NoInit<T>>;
+
 struct Level {  // an aggregate graph; the diagonal holds each part's internal weight, both directions
     i32 n = 0;
     std::vector<i64> ptr;
-    std::vector<i32> idx;
-    std::vector<double> w;
+    Buf<i32> idx;
+    Buf<double> w;
     G<double> view() const { return {n, ptr.data(), idx.data(), w.data()}; }
 };
 
@@ -169,78 +190,30 @@ struct Scratch {
 };
 
 // ---- colouring ----------------------------------------------------------------------------------------------------
-// Greedy in the order of priorities from the seed: each vertex takes the smallest colour none of its earlier
-// neighbours has. One thread: one pass in priority order. Several: the same colouring, each vertex counting its
-// earlier neighbours and coloured by the thread that finishes the last of them (Jones-Plassmann without rounds; the
-// first version rescanned every uncoloured vertex each round, 80-270 rounds, 40 % of a run; docs/experiments.md).
-// A vertex's colour depends only on its earlier neighbours' colours, so which thread colours it does not matter.
-// order = vertices by colour, then by id.
+// Greedy, one vertex at a time in the order of priorities from the seed: each takes the smallest colour none of its
+// neighbours has. One pass over the edges, on one thread: Jones-Plassmann's parallel rounds took 80 to 270 rounds
+// and 40 % of a run, and the same colouring on several threads without rounds was slower than one thread
+// (docs/experiments.md, sections 1 and 13). order = vertices by colour, then by id.
 template <class W>
-i32 colour(const G<W>& g, u64 key, std::vector<i32>& col, std::vector<i32>& order, std::vector<i64>& cstart, int T,
-           std::vector<Scratch>& sc) {
+i32 colour(const G<W>& g, u64 key, std::vector<i32>& col, std::vector<i32>& order, std::vector<i64>& cstart,
+           Scratch& s) {
     const i32 n = g.n;
-    if (T == 1) {
-        Scratch& s = sc[0];
-        std::vector<std::pair<u64, i32>> pri(n);
-        for (i32 u = 0; u < n; ++u) pri[u] = {mix(key ^ (u64)u), u};
-        std::sort(pri.begin(), pri.end());
-        std::fill(col.begin(), col.begin() + n, -1);
-        std::fill(s.mark.begin(), s.mark.begin() + n + 1, -1);  // mark[c] == u: a neighbour of u has colour c
-        for (const auto& [x, u] : pri) {
-            for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
-                const i32 v = g.idx[e];
-                if (col[v] >= 0) s.mark[col[v]] = u;
-            }
-            i32 c = 0;
-            while (s.mark[c] == u) ++c;
-            col[u] = c;
-        }
-    } else {
-        std::vector<u64> pri(n);
-        std::vector<i32> cnt(n), ready(n);
-        i64 nr = 0;
-#pragma omp parallel num_threads(team(T))
-        {
-            Scratch& s = sc[omp_get_thread_num()];
-            std::fill(s.mark.begin(), s.mark.begin() + n + 1, -1);
-            std::vector<i32> loc;
-#pragma omp for schedule(static)
-            for (i32 u = 0; u < n; ++u) pri[u] = mix(key ^ (u64)u);  // a bijection: no ties
-#pragma omp for schedule(dynamic, 1024)
-            for (i32 u = 0; u < n; ++u) {
-                i32 k = 0;
-                for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) k += pri[g.idx[e]] < pri[u];
-                cnt[u] = k;
-                if (k == 0) loc.push_back(u);
-            }
-            const i64 at = __atomic_fetch_add(&nr, (i64)loc.size(), __ATOMIC_RELAXED);
-            std::copy(loc.begin(), loc.end(), ready.begin() + at);
-#pragma omp barrier
-            // no rounds: the thread whose decrement makes a vertex ready colours it next (its earlier neighbours'
-            // colours were written before their decrements, which this thread has acquired)
-#pragma omp for schedule(dynamic, 16)
-            for (i64 i = 0; i < nr; ++i) {
-                loc.assign(1, ready[i]);
-                while (!loc.empty()) {
-                    const i32 u = loc.back();
-                    loc.pop_back();
-                    for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
-                        const i32 v = g.idx[e];
-                        if (pri[v] < pri[u]) s.mark[col[v]] = u;
-                    }
-                    i32 c = 0;
-                    while (s.mark[c] == u) ++c;
-                    col[u] = c;
-                    for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
-                        const i32 v = g.idx[e];
-                        if (pri[v] > pri[u] && __atomic_sub_fetch(&cnt[v], 1, __ATOMIC_ACQ_REL) == 0) loc.push_back(v);
-                    }
-                }
-            }
-        }
-    }
+    std::vector<std::pair<u64, i32>> pri(n);
+    for (i32 u = 0; u < n; ++u) pri[u] = {mix(key ^ (u64)u), u};
+    std::sort(pri.begin(), pri.end());
+    std::fill(col.begin(), col.begin() + n, -1);
+    std::fill(s.mark.begin(), s.mark.begin() + n + 1, -1);  // mark[c] == u: a neighbour of u has colour c
     i32 ncol = 0;
-    for (i32 u = 0; u < n; ++u) ncol = std::max(ncol, col[u] + 1);
+    for (const auto& [x, u] : pri) {
+        for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
+            const i32 v = g.idx[e];
+            if (col[v] >= 0) s.mark[col[v]] = u;
+        }
+        i32 c = 0;
+        while (s.mark[c] == u) ++c;
+        col[u] = c;
+        ncol = std::max(ncol, c + 1);
+    }
     cstart.assign((size_t)ncol + 1, 0);
     for (i32 u = 0; u < n; ++u) ++cstart[col[u] + 1];
     for (i32 c = 0; c < ncol; ++c) cstart[c + 1] += cstart[c];
@@ -283,7 +256,7 @@ inline i32 best(const G<W>& g, i32 u, const i32* com, const i64* K, const i64* k
 // Sweeps until a sweep gains no more than tol (edge-weight units) or L sweeps. Serial (graphs below
 // Params::serial_below): one vertex at a time in `order`. Otherwise colour by colour, decide then move.
 template <class W>
-int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double tol, int L, bool serial, i32* com,
+int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double tol, int L, bool serial, const i32* col, i32* com,
                i64* K, char* aff, i32* tgt, double* gv, const std::vector<i32>& order, const std::vector<i64>& cstart,
                int T, std::vector<Scratch>& sc) {
     const i32 n = g.n;
@@ -322,42 +295,74 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
         }
         return sweeps;
     }
+    // Colour by colour, decide then move. naff[c] counts the vertices of colour c to revisit: a colour with none is
+    // skipped, and a sweep with fewer than SMALL_SWEEP runs on one thread. Both keep every decision as it is (a
+    // colour still decides on the state before it) and save the two barriers per colour that otherwise dominate
+    // the later sweeps on many threads (docs/experiments.md, section 14).
     const i32 ncol = (i32)cstart.size() - 1;
     std::fill(tgt, tgt + n, -1);
+    std::vector<i64> naff(ncol);
+    for (i32 c = 0; c < ncol; ++c) naff[c] = cstart[c + 1] - cstart[c];
+    auto decide = [&](i64 i, Scratch& s) {
+        const i32 u = order[i];  // tgt[u] is -1 here (set below, reset when applied)
+        if (!aff[u]) return;
+        aff[u] = 0;
+        double x;
+        const i32 b = best(g, u, com, K, kf, inv_s, gam, s, x);
+        if (b != com[u]) {
+            tgt[u] = b;
+            gv[u] = x;
+        }
+    };
+    auto apply = [&](i64 i, i64& mv, i64& sm, i64* cnt) {  // cnt[c]: colour-c vertices this made to revisit
+        const i32 u = order[i];
+        const i32 b = tgt[u];
+        if (b < 0) return;
+        tgt[u] = -1;
+        const i32 d = com[u];
+        __atomic_fetch_sub(&K[d], kf[u], __ATOMIC_RELAXED);
+        __atomic_fetch_add(&K[b], kf[u], __ATOMIC_RELAXED);
+        com[u] = b;
+        ++mv;
+        sm += (i64)std::llround(gv[u] * scale);
+        for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
+            const i32 v = g.idx[e];
+            if (v != u && com[v] != b && !__atomic_load_n(&aff[v], __ATOMIC_RELAXED) &&
+                __atomic_exchange_n(&aff[v], (char)1, __ATOMIC_RELAXED) == 0)
+                ++cnt[col[v]];
+        }
+    };
     i64 moved = 0, sum = 0;
     bool stop = false;
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Scratch& s = sc[omp_get_thread_num()];
+        std::vector<i64> cnt(ncol, 0);
         for (int sw = 0; sw < L; ++sw) {
-            for (i32 c = 0; c < ncol; ++c) {
-#pragma omp for schedule(dynamic, 256)
-                for (i64 i = cstart[c]; i < cstart[c + 1]; ++i) {
-                    const i32 u = order[i];  // tgt[u] is -1 here (set below, reset when applied)
-                    if (!aff[u]) continue;
-                    aff[u] = 0;
-                    double x;
-                    const i32 b = best(g, u, com, K, kf, inv_s, gam, s, x);
-                    if (b != com[u]) {
-                        tgt[u] = b;
-                        gv[u] = x;
-                    }
+            i64 total = 0;  // naff is not written between the last barrier and here: every thread sees the same
+            for (i32 c = 0; c < ncol; ++c) total += naff[c];
+            if (total < SMALL_SWEEP) {
+#pragma omp single
+                for (i32 c = 0; c < ncol; ++c) {
+                    if (naff[c] == 0) continue;
+                    naff[c] = 0;
+                    for (i64 i = cstart[c]; i < cstart[c + 1]; ++i) decide(i, s);
+                    for (i64 i = cstart[c]; i < cstart[c + 1]; ++i) apply(i, moved, sum, naff.data());
                 }
-#pragma omp for schedule(dynamic, 256) reduction(+ : moved, sum)
-                for (i64 i = cstart[c]; i < cstart[c + 1]; ++i) {
-                    const i32 u = order[i];
-                    const i32 b = tgt[u];
-                    if (b < 0) continue;
-                    tgt[u] = -1;
-                    const i32 d = com[u];
-#pragma omp atomic
-                    K[d] -= kf[u];
-#pragma omp atomic
-                    K[b] += kf[u];
-                    com[u] = b;
-                    ++moved;
-                    sum += (i64)std::llround(gv[u] * scale);
-                    mark_neighbours(u, b);
+            } else {
+                for (i32 c = 0; c < ncol; ++c) {
+                    if (naff[c] == 0) continue;  // the same value for every thread (written only in apply phases)
+#pragma omp for schedule(dynamic, 256)
+                    for (i64 i = cstart[c]; i < cstart[c + 1]; ++i) decide(i, s);
+#pragma omp for schedule(dynamic, 256) reduction(+ : moved, sum) nowait
+                    for (i64 i = cstart[c]; i < cstart[c + 1]; ++i) apply(i, moved, sum, cnt.data());
+                    for (i32 k = 0; k < ncol; ++k)  // colour c's moves mark other colours only
+                        if (cnt[k]) {
+                            __atomic_fetch_add(&naff[k], cnt[k], __ATOMIC_RELAXED);
+                            cnt[k] = 0;
+                        }
+                    if (omp_get_thread_num() == 0) naff[c] = 0;  // every thread read it before the last barrier
+#pragma omp barrier
                 }
             }
 #pragma omp single
@@ -401,23 +406,26 @@ void refine(const G<W>& g, const i64* kf, double inv_s, double gam, double theta
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Scratch& s = sc[omp_get_thread_num()];
+        // every vertex a singleton part, with its weight to the rest of its community: over all vertices at once,
+        // so the largest community's task (one thread) holds only the merging below
+#pragma omp for schedule(dynamic, 1024)
+        for (i32 u = 0; u < n; ++u) {
+            const i32 c = P[u];
+            R[u] = u;
+            Kr[u] = (double)kf[u] * inv_s;
+            size[u] = 1;
+            double e = 0;
+            for (i64 j = g.ptr[u]; j < g.ptr[u + 1]; ++j) {
+                const i32 v = g.idx[j];
+                if (v != u && P[v] == c) e += (double)g.w[j];
+            }
+            cext[u] = e;
+        }
 #pragma omp for schedule(dynamic, 1)
         for (size_t q = 0; q < comms.size(); ++q) {
             const i32 c = comms[q];
             const i64 a = off[c], z = off[c + 1];
             const double St = (double)K[c] * inv_s;
-            for (i64 i = a; i < z; ++i) {
-                const i32 u = mem[i];
-                R[u] = u;
-                Kr[u] = (double)kf[u] * inv_s;
-                size[u] = 1;
-                double e = 0;
-                for (i64 j = g.ptr[u]; j < g.ptr[u + 1]; ++j) {
-                    const i32 v = g.idx[j];
-                    if (v != u && P[v] == c) e += (double)g.w[j];
-                }
-                cext[u] = e;
-            }
             if (z - a == 1) continue;
             Seq rng{mix(key ^ (u64)c)};
             s.perm.assign(mem.begin() + a, mem.begin() + z);
@@ -475,13 +483,14 @@ void refine(const G<W>& g, const i64* kf, double inv_s, double gam, double theta
 template <class W>
 void aggregate(const G<W>& g, const i64* kf, const i32* R, const i32* P, i32* newid, Level& out,
                std::vector<i64>& kf_out, i32* init, std::vector<i32>& ren, std::vector<i64>& off,
-               std::vector<i32>& mem, int T, std::vector<Scratch>& sc) {
+               std::vector<i32>& mem, Buf<i32>& bidx, Buf<double>& bw, int T, std::vector<Scratch>& sc) {
     const i32 n = g.n;
     ren.assign(n, -1);
     for (i32 u = 0; u < n; ++u) ren[R[u]] = 0;
     i32 N = 0;
     for (i32 c = 0; c < n; ++c)
         if (ren[c] == 0) ren[c] = N++;
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
     for (i32 u = 0; u < n; ++u) newid[u] = ren[R[u]];
     off.assign((size_t)N + 1, 0);
     for (i32 u = 0; u < n; ++u) ++off[newid[u] + 1];
@@ -495,6 +504,7 @@ void aggregate(const G<W>& g, const i64* kf, const i32* R, const i32* P, i32* ne
     kf_out.assign(N, 0);
     std::vector<i64> ub((size_t)N + 1, 0);
     std::vector<i32> cnt(N);
+#pragma omp parallel for schedule(dynamic, 256) num_threads(team(T)) if (T > 1)
     for (i32 C = 0; C < N; ++C) {
         i64 deg = 0, k = 0;
         for (i64 i = off[C]; i < off[C + 1]; ++i) {
@@ -502,12 +512,13 @@ void aggregate(const G<W>& g, const i64* kf, const i32* R, const i32* P, i32* ne
             deg += g.ptr[u + 1] - g.ptr[u];
             k += kf[u];
         }
-        ub[C + 1] = ub[C] + deg;
+        ub[C + 1] = deg;
         kf_out[C] = k;
         init[C] = ren[P[mem[off[C]]]];
     }
-    std::vector<i32> bidx(ub[N]);
-    std::vector<double> bw(ub[N]);
+    for (i32 C = 0; C < N; ++C) ub[C + 1] += ub[C];
+    bidx.resize(ub[N]);  // kept from level to level: only the first, largest level maps new memory
+    bw.resize(ub[N]);
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Scratch& s = sc[omp_get_thread_num()];
@@ -538,14 +549,19 @@ void aggregate(const G<W>& g, const i64* kf, const i32* R, const i32* P, i32* ne
     }
 }
 
-i32 distinct(i32 n, const i32* lab, std::vector<char>& seen) {
-    seen.assign(n, 0);
+i32 distinct(i32 n, const i32* lab, std::vector<char>& seen, int T) {
+    seen.resize(n);
     i32 k = 0;
-    for (i32 u = 0; u < n; ++u)
-        if (!seen[lab[u]]) {
-            seen[lab[u]] = 1;
-            ++k;
-        }
+#pragma omp parallel num_threads(team(T)) if (T > 1)
+    {
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u) seen[u] = 0;
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u)
+            if (!__atomic_load_n(&seen[lab[u]], __ATOMIC_RELAXED)) __atomic_store_n(&seen[lab[u]], (char)1, __ATOMIC_RELAXED);
+#pragma omp for schedule(static) reduction(+ : k)
+        for (i32 u = 0; u < n; ++u) k += seen[u];
+    }
     return k;
 }
 
@@ -590,10 +606,12 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
         std::vector<i32> com(n), tgt(n), col(n), order(n), P(n), R(n), size(n), newid(n), map(n), init(n),
             mem(n), ren, comms;
         std::vector<i64> K(n), cstart, cstart0, off, kf, kf_next;
-        std::vector<i32> order0;
+        std::vector<i32> order0, col0;
         std::vector<char> aff(n), seen;
         std::vector<double> gv(n), Kr(n), cext(n);
         Level lv[2];
+        Buf<i32> bidx;
+        Buf<double> bw;
 
         for (int it = 0; it < std::max(1, p.iterations); ++it) {
             kf = kf0;
@@ -609,6 +627,7 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
                 i32 ncol = 1;
                 if (lvl == 0 && !cstart0.empty()) {
                     std::copy(order0.begin(), order0.end(), order.begin());
+                    std::copy(col0.begin(), col0.end(), col.begin());
                     cstart = cstart0;
                     ncol = (i32)cstart.size() - 1;
                 } else {
@@ -618,23 +637,31 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
                                   [key](i32 a, i32 b) { return mix(key ^ (u64)a) < mix(key ^ (u64)b); });
                         cstart.assign({0, (i64)nl});
                     } else
-                        ncol = colour(g, key, col, order, cstart, T, sc);
+                        ncol = colour(g, key, col, order, cstart, sc[0]);
                     if (lvl == 0) {
                         order0.assign(order.begin(), order.begin() + nl);
+                        col0.assign(col.begin(), col.begin() + nl);
                         cstart0 = cstart;
                     }
                 }
                 const double tc = now();
-                std::fill(K.begin(), K.begin() + nl, 0);
-                for (i32 u = 0; u < nl; ++u) K[com[u]] += kf[u];
-                std::fill(aff.begin(), aff.begin() + nl, 1);
+#pragma omp parallel num_threads(team(T)) if (T > 1)
+                {
+#pragma omp for schedule(static)
+                    for (i32 u = 0; u < nl; ++u) {
+                        K[u] = 0;
+                        aff[u] = 1;
+                    }
+#pragma omp for schedule(static)
+                    for (i32 u = 0; u < nl; ++u) __atomic_fetch_add(&K[com[u]], kf[u], __ATOMIC_RELAXED);
+                }
                 const int L = lvl == 0 ? p.max_sweeps : UPPER_SWEEPS;
-                const int sw = move_nodes(g, kf.data(), 1.0 / inv_s, gam, tol, L, serial, com.data(), K.data(),
+                const int sw = move_nodes(g, kf.data(), 1.0 / inv_s, gam, tol, L, serial, col.data(), com.data(), K.data(),
                                           aff.data(), tgt.data(), gv.data(), order, cstart, T, sc);
                 st.sweeps += sw;
                 ++st.levels;
                 const double tm = now();
-                const i32 nP = distinct(nl, com.data(), seen);
+                const i32 nP = distinct(nl, com.data(), seen, T);
                 if (verbose())
                     std::fprintf(stderr, "eca-leiden: it %d level %d: %d vertices, %d colours, %d sweeps, %d communities", it, lvl, nl,
                                  ncol, sw, nP);
@@ -646,12 +673,12 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
                 refine(g, kf.data(), inv_s, gam, p.randomness, name(p.seed, (u64)it, (u64)lvl, REFINE), P.data(), K.data(),
                        R.data(), Kr.data(), size.data(), cext.data(), off, mem, comms, T, sc);
                 const double tr = now();
-                i32 nR = distinct(nl, R.data(), seen);
+                i32 nR = distinct(nl, R.data(), seen, T);
                 if (nR == nl) {  // refinement merged nothing: aggregate on P (igraph)
                     std::copy(P.begin(), P.begin() + nl, R.begin());
                     nR = nP;
                 }
-                aggregate(g, kf.data(), R.data(), P.data(), newid.data(), dst, kf_next, init.data(), ren, off, mem, T, sc);
+                aggregate(g, kf.data(), R.data(), P.data(), newid.data(), dst, kf_next, init.data(), ren, off, mem, bidx, bw, T, sc);
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
                 for (i32 u = 0; u < n; ++u) map[u] = newid[map[u]];
                 std::copy(init.begin(), init.begin() + dst.n, com.begin());
@@ -664,6 +691,7 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
             };
             bool done = level(g0, 0, lv[0]);
             for (int lvl = 1, cur = 0; !done && lvl < 100; ++lvl, cur ^= 1) done = level(lv[cur].view(), lvl, lv[cur ^ 1]);
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
             for (i32 u = 0; u < n; ++u) q[u] = com[map[u]];
         }
     }

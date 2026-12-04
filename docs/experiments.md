@@ -303,7 +303,7 @@ and 67,000-cell graphs. Against all 6 it gains +3e-4 on average (lung_zoom r 0.3
 r 0.5 -17); against all 20 it is ahead on every large graph and 2-5e-4 behind on osp_sample below r 1. Kept:
 `max_sweeps` (6) is the input graph's cap, the aggregate levels have 20.
 
-## 13. Colouring on several threads (kept)
+## 13. Colouring on several threads (dropped)
 
 Greedy colouring in priority order on several threads, giving the same colours as one thread: each vertex counts its
 earlier neighbours and is coloured once the last of them is. First with rounds (a barrier per round): PBMC68k level
@@ -311,3 +311,49 @@ earlier neighbours and is coloured once the last of them is. First with rounds (
 rounds being many and short. Then without rounds: the thread whose decrement makes a vertex ready colours it at once
 (its earlier neighbours' colours were written before their decrements, which it has acquired). Labels are identical
 at 1-16 threads (tests; `speed2.py`).
+
+Dropped after the 16-CPU timings (`prof16.py`, job 54732945, AMD EPYC 9384X; colour seconds summed over the levels,
+pbmc_cross r 0.5): 0.025 on one thread (the serial code), 0.037-0.041 on 2-16 pinned threads; lymph r 0.5 0.043
+against 0.051-0.063. On this node's Xeon Gold 5118 the same: PBMC68k r 0.5 0.040 serial against 0.082-0.088 at 4
+and 16 threads. The ready-counting costs more than one thread spends on the whole graph, so colouring is serial
+again; level 0's colouring is still computed once per call (section 3).
+
+## 14. Where 16 threads wait (kept: three changes that keep every label) (`phases.py`, `ab.py`, `same.py`)
+
+On 16 threads a call is barely faster than on 4 (PBMC68k r 0.5, Xeon Gold 5118: 0.274 s at 4, 0.312 s at 16). A
+`perf` profile at 16 threads puts about 65 % of the samples in libgomp's spin-wait: threads wait at barriers for
+serial stretches and for the one thread with the largest piece. Per-level timings (`ECA_LEIDEN_VERBOSE=1`) show
+which:
+
+- move: an aggregate level has 27-54 colours and up to 20 sweeps, each colour two barriers, many colours with no
+  vertex left to revisit;
+- refine: one thread per community; in the second iteration PBMC68k has 13 communities, the largest 18,224 of
+  67,573 vertices, so one thread refines 27 % of the graph while the others wait (0.021 s of iteration 2's level 0
+  at 16 threads, 0.057 s at one);
+- aggregate: at level 0 on 16 threads 0.0096 s allocating the 1.6 million-entry edge buffers and 0.0072 s the output
+  graph against 0.0024 s merging the edges: the time is one thread zeroing fresh memory and taking its page faults.
+
+Changes, all giving the same labels as before at 1, 4 and 16 threads on five graphs at r 0.5 and 2 (`same.py`):
+
+1. move skips colours with nothing to revisit, and a sweep with fewer than 1,024 vertices to revisit runs on one
+   thread (no barriers);
+2. refine's per-vertex setup (singleton part, its weight to the rest of its community) runs over all vertices in
+   parallel, outside the per-community tasks; aggregate's per-part sums and the level's bookkeeping (community
+   totals, counts of distinct labels) are parallel loops;
+3. the edge buffers are kept from level to level and never zeroed (an allocator whose resize leaves elements unset),
+   so only the first level maps new memory and the threads that fill it fault it in.
+
+Best of 3 seconds on this node (16 CPUs, threads pinned to the first T); before = section 12's code, (1) alone
+measured separately: PBMC68k r 0.5 T16 0.300 -> 0.261, lymph r 2 T16 0.476 -> 0.432:
+
+| graph, r | T1 before / after | T4 before / after | T8 before / after | T16 before / after |
+|---|---|---|---|---|
+| pbmc_cross 0.5 | 0.551 / 0.532 | 0.380 / 0.322 | 0.313 / 0.250 | 0.305 / 0.226 |
+| pbmc_cross 2 | 0.791 / 0.767 | 0.466 / 0.409 | 0.397 / 0.324 | 0.359 / 0.282 |
+| lymph 0.5 | 1.066 / 1.042 | 0.585 / 0.511 | 0.472 / 0.397 | 0.422 / 0.346 |
+| lymph 2 | 1.461 / 1.413 | 0.796 / 0.698 | 0.560 / 0.485 | 0.490 / 0.402 |
+| lung_cross 0.5 | 0.358 / 0.344 | 0.210 / 0.199 | 0.155 / 0.145 | 0.139 / 0.131 |
+| lung_cross 2 | 0.458 / 0.446 | 0.243 / 0.227 | 0.191 / 0.180 | 0.203 / 0.157 |
+
+(2) alone was within noise (PBMC68k r 0.5 T16 0.262 with it, 0.261 without); (3) gave most of the rest (aggregate at
+level 0, 16 threads, 0.022 -> 0.006 s). What is left at 16 threads is mostly refine's largest community.
