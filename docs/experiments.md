@@ -452,3 +452,229 @@ Moving such a level one vertex at a time instead (`serial_below` above its size)
 | lymph 2 | 1.365 / 0.621 / 0.326, 0.79145 | 1.370 / 0.624 / 0.328, 0.79145 | 1.375 / 0.618 / 0.326, 0.79182 |
 
 No consistent gain; 2048 stays.
+
+## 20. Two modes, integer weights, one build per CPU family (kept) (`ab2.py` -> `ab2-1.txt`, `same2.py`)
+
+Owner 2026-12-04: a switch for "same seed, same labels", off by default for speed. `deterministic=True` is the
+algorithm of sections 1-19. The fast mode (default) moves vertices on all threads at once, each as soon as it has
+decided (community totals by atomic integer additions), and refines all vertices at once: a vertex leaves its
+singleton part only by turning its size 1 -> 0 (fails if somebody joined meanwhile), and joins part r only by turning
+r's size s -> s + 1 for s > 0 (fails if r's own vertex left meanwhile; then it stays), so every part keeps the vertex
+it was founded on and stays connected. One thread: the same labels for a seed.
+
+At the same time every weight became a 64-bit integer: the input's float or double weights times 2^shift (2m just
+below 2^61), the fraction cut off. Integer sums do not depend on the order of the additions, so vector code gives the
+scalar code's bytes and every CPU gives the same labels. src/leiden.cpp is compiled six times (x86-64, x86-64-v3,
+znver2, x86-64-v4, skylake-avx512, znver4; each -O3 -ffp-contract=off, its own namespace) and src/dispatch.cpp picks
+one at load time (`eca_leiden.build()`, `ECA_LEIDEN_ARCH=<name>` forces one), as eca-umap and eca-deg do.
+
+Deterministic labels identical to 9e779b9 at 1, 4 and 16 threads (pbmc_cross, lung_zoom, osp_sample, r 0.5 and 2), and
+identical across the builds runnable here (test_same_labels_on_every_build). Best of 3 wall seconds of the call,
+modularity (dev node, Zen4: the znver4 build):
+
+| graph, r | old T1 / T4 | det T1 / T4 | fast T1 / T4 | RB old = det / fast |
+|---|---|---|---|---|
+| pbmc_cross 0.5 | 0.476 / 0.177 | 0.477 / 0.173 | 0.400 / 0.116 | 0.8533 / 0.8550 |
+| pbmc_cross 2 | 0.649 / 0.235 | 0.653 / 0.235 | 0.566 / 0.164 | 0.6921 / 0.6892 |
+| lymph 0.5 | 0.955 / 0.308 | 0.954 / 0.307 | 0.750 / 0.212 | 0.8856 / 0.8863 |
+| lymph 2 | 1.236 / 0.402 | 1.251 / 0.404 | 0.996 / 0.282 | 0.7940 / 0.7893 |
+| lung_cross 0.5 | 0.303 / 0.105 | 0.305 / 0.105 | 0.255 / 0.075 | 0.9411 / 0.9401 |
+
+The fast mode saves the colouring and both barriers per colour: 16-21 % on one thread, 29-34 % on four.
+
+## 21. Input check by a hash; edges printed per level (kept) (`ab2-2.txt`)
+
+The symmetry check looked each entry's mirror up (section 18). Now one pass: every entry above the diagonal adds
+mix(row, column, weight bits) to a 64-bit sum, every entry below subtracts mix(column, row, weight bits); a symmetric
+matrix sums to 0 (a non-symmetric one passes with probability 2^-64). A row not strictly increasing returns code 5 and
+Python then sorts and sums duplicates and checks again (test_unsorted_rows). Whole call, det, T1: pbmc_cross r 0.5
+0.477 -> 0.453 s (two dev jobs on the same node).
+
+## 22. Scans, batched exp, aggregate rows written in place (kept) (`edits/e1_scan.py`, `e2.py`; `ab2-2.txt`)
+
+Per level on PBMC68k r 0.5, fast, one thread (`lv2.py` -> `lv2-1.txt`): iteration 0 level 0 moving 0.091 s,
+refinement 0.020, aggregation 0.033; the first aggregate level (1.08 million edges) runs 20 sweeps; refinement 0.12 s
+in all, of which exp about 30 %. Changes: the graph passed by value with restrict pointers; one Acc struct per scan
+kept in registers; the refinement's exp for all of a vertex's choices at once (AVX-512 8 lanes / AVX2 4 lanes, the
+scalar exp_neg's bits exactly: Horner without FMA, 2^k added to the exponent bits); the aggregate graph's rows left
+with gaps (CSR with a row end per row) instead of being copied into a packed graph. Labels identical.
+
+| graph, r | det T1 / T4 before -> after | fast T1 / T4 before -> after |
+|---|---|---|
+| pbmc_cross 0.5 | 0.453 / 0.195 -> 0.366 / 0.170 | 0.373 / 0.132 -> 0.299 / 0.117 |
+| pbmc_cross 2 | 0.630 / 0.263 -> 0.525 / 0.240 | 0.540 / 0.187 -> 0.460 / 0.169 |
+| lymph 0.5 | 0.905 / 0.333 -> 0.752 / 0.298 | 0.694 / 0.236 -> 0.582 / 0.212 |
+| lymph 2 | 1.195 / 0.434 -> 1.010 / 0.393 | 0.939 / 0.316 -> 0.802 / 0.287 |
+| lung_cross 0.5 | 0.288 / 0.123 -> 0.244 / 0.112 | 0.238 / 0.089 -> 0.205 / 0.082 |
+
+## 23. Vector gathers in the scans (dropped, except the refinement's own-community sum) (`edits/e3_simd.py`; `ab2-3.txt`)
+
+After local moving most of a vertex's neighbours are in its own community. Tried: gather 16 (AVX-512) or 8 (AVX2)
+neighbours' labels, compare with the vertex's own, add the matching weights with masked integer adds, and send only
+the others through the scalar table. Labels identical. Best of 3 (dev, Zen4), fast T1:
+
+| graph, r | no gather (p3) | gather, znver4 build | gather, AVX2 build | scalar build (sse2) |
+|---|---|---|---|---|
+| pbmc_cross 0.5 | 0.297 | 0.302 | 0.348 | 0.335 |
+| pbmc_cross 2 | 0.460 | 0.425 | 0.496 | 0.506 |
+| lymph 0.5 | 0.580 | 0.571 | 0.698 | 0.641 |
+| lymph 2 | 0.799 | 0.764 | 0.929 | 0.883 |
+
+Neutral to 8 % on Zen4's AVX-512, and the AVX2 build was slower than plain scalar code (Zen4's AVX2 gathers are slow);
+on the session node's Skylake, pbmc_cross r 0.5 T1 0.380 (p3) against 0.412 s. Dropped for the move and refinement
+scans (section 24 does better without vectors); kept only for refine_init's sum of a vertex's weight to its own
+community, which has no table behind it.
+
+## 24. Branch-free scans; bookkeeping on all threads (kept) (`edits/e4_book.py`, `e5_branchless.py`; `perfmode.py`, `ab2-4.txt`)
+
+perf stat on the session node (Xeon 5118, skx build, PBMC68k r 0.5 and 2, fast, one thread): 6.5 % of branches
+mispredicted, about one per two edges: "is this neighbour's community new?" and "is it the own one?" cannot be
+predicted. Now Acc::add has no branch: a label's slot is either its old one or the next free one (a conditional
+move), the weight array is kept zero past the used part, and an edge to leave out is added with weight 0. Cycles
+36.6 -> 31.4 billion, branch misses 440 -> 204 million, instructions per cycle 1.09 -> 1.45. Also: the aggregation's
+renumbering, counting and grouping run on the team (block prefix sums; atomic counts then a sort per group). Labels
+identical. Best of 3 (dev, Zen4):
+
+| graph, r | fast T1 p3 -> p5 | fast T4 p3 -> p5 | det T1 p3 -> p5 | det T4 p3 -> p5 |
+|---|---|---|---|---|
+| pbmc_cross 0.5 | 0.296 -> 0.262 | 0.117 -> 0.106 | 0.367 -> 0.330 | 0.169 -> 0.159 |
+| pbmc_cross 2 | 0.459 -> 0.368 | 0.168 -> 0.149 | 0.525 -> 0.442 | 0.239 -> 0.212 |
+| lymph 0.5 | 0.583 -> 0.504 | 0.211 -> 0.196 | 0.762 -> 0.699 | 0.298 -> 0.285 |
+| lymph 2 | 0.801 -> 0.674 | 0.282 -> 0.262 | 1.010 -> 0.903 | 0.389 -> 0.366 |
+| heart360 0.5 | 2.083 -> 1.999 | 0.696 -> 0.692 | 2.921 -> 2.889 | 1.038 -> 1.056 |
+| heart360 2 | 3.019 -> 2.739 | 0.970 -> 0.939 | 3.957 -> 3.781 | 1.360 -> 1.338 |
+
+The p5 builds compared on the same node (fast T1, pbmc_cross r 0.5): znver4 0.262, AVX2 0.269, x86-64 0.307 s:
+the per-CPU builds are worth 15 %.
+
+heart360 is the heart_male release of parse-5M (360,570 cells, 8,348,016 stored entries, scanpy connectivities;
+`data/heart360.npz`). There the branches matter less: memory does.
+
+## 25. Large graph: prefetch and 2 MB pages (kept) (`perf-tlb-heart.txt`; `edits/e6_pf_huge.py`, `buildvar.sh`; `ab2-5.txt`)
+
+perf stat, heart360, one call at r 0.5 and one at 2, one thread (session node, skx build; the counts include Python
+and loading): fast 28.5 billion cycles, 42 million page walks, 29 million last-level misses; det 33.6 billion, 62
+million, 57 million. At about 30 cycles per walk and 200 per miss: address translation about 5 % of the cycles,
+waiting for memory about 20 % (fast) and 34 % (det). Three switches, each built separately (labels identical):
+
+- EL_PF: in every scan, prefetch the label of the edge 8 ahead (`map[idx[e + 8]]`, bounded by the array);
+- EL_PFR: in the deterministic mode's orders (colour classes, a community's shuffled vertices), prefetch the row
+  of the vertex 8 ahead, and its part and outside weight;
+- EL_HUGE: arrays of 1 MB and more on 2 MB pages (aligned_alloc + madvise(MADV_HUGEPAGE); the nodes run THP in
+  madvise mode), the scan tables and the per-vertex arrays included; the input arrays are numpy's.
+
+Best of 3 seconds (dev, Zen4):
+
+| | base | edges 8 ahead | 16 ahead | rows 8 ahead | 2 MB pages | all three |
+|---|---|---|---|---|---|---|
+| heart360 0.5 fast T1 | 1.952 | 1.884 | 1.896 | 1.958 | 1.851 | 1.768 |
+| heart360 0.5 fast T4 | 0.559 | 0.545 | 0.546 | 0.559 | 0.534 | 0.521 |
+| heart360 2 fast T1 | 2.678 | 2.579 | 2.594 | 2.681 | 2.547 | 2.449 |
+| heart360 0.5 det T1 | 2.838 | 2.811 | | 2.635 | 2.710 | 2.503 |
+| heart360 0.5 det T4 | 0.948 | 0.939 | | 0.890 | 0.920 | 0.865 |
+| heart360 2 det T1 | 3.712 | 3.671 | | 3.445 | 3.584 | 3.313 |
+| pbmc_cross 0.5 fast T1 | 0.261 | 0.262 | 0.263 | 0.262 | 0.250 | 0.250 |
+| pbmc_cross 0.5 det T1 | 0.331 | 0.333 | | 0.319 | 0.317 | 0.305 |
+| pbmc_cross 2 det T1 | 0.446 | 0.449 | | 0.428 | 0.428 | 0.416 |
+
+All three kept: 9-12 % on the large graph, 4-8 % on PBMC68k, never slower. Row prefetch does nothing in the fast mode
+(its rows come in id order already).
+
+## 26. Fast mode: quality, and blocks in seed order (kept) (`qmode.py` -> `qmode-1.tsv`, `qmode-2.tsv`; `qout.py`, `rbsum.py`)
+
+Quality line of the plan: the fast mode within igraph's seed spread, else not the default. Six graphs, r 0.1-10,
+seeds 0-4, default iterations, against igraph's two iterations (quality2-2.tsv); per arm the mean over the 48 cells
+of (mean RB - igraph's mean RB), the cells above igraph's mean, and the cells whose mean lies below igraph's lowest
+seed:
+
+| arm | vs igraph's mean | above | below igraph's lowest |
+|---|---|---|---|
+| det, 4 threads | +18.1e-4 | 40 | 2 (lung_zoom 0.1 -2.2, 0.3 -18.7) |
+| fast, id order, 1 thread | +15.4e-4 | 38 | 2 (osp_sample 0.3 -20.2, pbmc_cross 0.1 -20.4) |
+| fast, id order, 4 threads | +14.0e-4 | 36 | 2 (lung_zoom 0.3 -17.4, pbmc_cross 1 -15.6) |
+| fast, moving blocks shuffled, 1 | +16.5e-4 | 42 | 1 |
+| fast, refinement blocks shuffled, 1 | +14.8e-4 | 39 | 5 |
+| fast, both shuffled, 1 thread | +19.0e-4 | 41 | 0 |
+| fast, both shuffled, 4 threads | +18.8e-4 | 42 | 1 (lymph 0.3 -10.4) |
+
+The fast mode passed already, 3-4e-4 below the deterministic mode on average (pbmc_cross r 2: 0.6892 against
+0.6921; lymph r 2 0.7893 against 0.7940). The cause is the order: every sweep and every refinement walked the vertices
+in id order. Now the vertices go to the threads in blocks of 256 consecutive ids, the blocks in an order from the seed
+(a new one per sweep, level and iteration; and per refinement): the memory access stays sequential inside a block, and
+the mean rises to the deterministic mode's. Only both together help. Kept.
+
+What the shuffled blocks cost (`ab2-7.txt`, best of 5, dev Zen4, id order -> shuffled): heart360 r 0.5 T1 1.794 ->
+1.847, T4 0.529 -> 0.539; r 2 T1 2.499 -> 2.474; pbmc_cross r 0.5 T1 0.267 -> 0.270; lymph r 0.5 T1 0.506 -> 0.514:
+0-3 %, paid for the quality.
+
+## 27. Aggregate graph numbered community by community (dropped) (`edits/e8_aggcom.py`; `qmode-3.tsv`, `ab2-7.txt`)
+
+The aggregate graph's vertices were numbered by their parts' founder vertices, so a community's parts lie scattered
+over the next level's arrays. EL_AGG_COM numbered them community by community (group the vertices by community, a
+part's place = its first member's), so the next level's scans stay near. Labels change; deterministic labels still
+identical at 1, 2 and 4 threads. Quality as before within noise (mean against the unchanged code: fast T1 -1.2e-4,
+T4 -0.9e-4, det +0.7e-4). Best of 5 seconds (dev, Zen4):
+
+| graph, r | fast T1 | fast T4 | det T1 | det T4 |
+|---|---|---|---|---|
+| heart360 0.5 | 1.847 -> 1.775 | 0.539 -> 0.564 | 2.523 -> 2.449 | 0.873 -> 0.879 |
+| heart360 2 | 2.474 -> 2.391 | 0.792 -> 0.830 | 3.331 -> 3.264 | 1.188 -> 1.236 |
+| pbmc_cross 0.5 | 0.270 -> 0.264 | 0.080 -> 0.086 | 0.348 -> 0.339 | 0.131 -> 0.131 |
+| lymph 0.5 | 0.514 -> 0.513 | 0.146 -> 0.160 | 0.746 -> 0.714 | 0.237 -> 0.245 |
+
+3-4 % faster on one thread, 4-10 % slower on four (the extra grouping sorts each community's members, and a few large
+communities leave threads idle). Dropped.
+
+## 28. Vertex order (`reorder.py`, `reorder2.py` -> `reorder-1..4.txt`; `edits/e9_renumber.py`; `ab2-7.txt`, `lv2-ro.txt`, `qmode-4.tsv`)
+
+scanpy's cell order has nothing to do with the graph: the median |u - v| / n over the edges is 0.293 on heart360 and
+0.292 on PBMC68k, as for a random permutation (0.293). The same graphs renumbered beforehand (in Python, outside the
+timing), best of 3 (dev, Zen4; this node was busy for `reorder-3/4`, so compare within a column only):
+
+| order (median abs(u - v) / n) | heart360 0.5 fast T1 / T4 | det T1 / T4 | pbmc_cross 0.5 fast T1 / T4 | det T1 / T4 |
+|---|---|---|---|---|
+| stored (0.293 / 0.292) | 2.343 / 0.732 | 3.267 / 1.072 | 0.282 / 0.118 | 0.356 / 0.169 |
+| reverse Cuthill-McKee (0.041 / 0.069) | 1.883 / 0.570 | 2.556 / 0.927 | 0.244 / 0.094 | 0.307 / 0.151 |
+| by r 20 labels (0.004 / 0.065) | 1.773 / 0.544 | 2.542 / 0.876 | 0.238 / 0.086 | 0.328 / 0.152 |
+| by r 0.5 labels (0.043 / 0.041) | 1.996 / 0.592 | 2.653 / 0.888 | 0.254 / 0.097 | 0.296 / 0.143 |
+| by r 0.5, then r 20 (0.004 / 0.018) | 1.823 / 0.529 | 2.624 / 0.888 | 0.235 / 0.084 | 0.314 / 0.144 |
+
+So a good order is worth about 20 % on the large graph and 10-15 % on PBMC68k (scipy's RCM itself took 0.165 s on
+heart360). In the library (EL_REORDER_MIN): a breadth-first order from vertex 0 (neighbours in row order), the graph
+copied in it, the labels mapped back, the canonical labelling on the original numbers; deterministic labels identical
+at 1, 3 and 4 threads. But the renumbering costs 0.173 s on one thread and 0.09 s on four (serial breadth-first walk,
+then the copy), so the whole call (best of 5): heart360 r 0.5 fast T1 1.847 -> 1.638, T4 0.539 -> 0.526; det T1 2.523
+-> 2.350, T4 0.873 -> 0.896; pbmc_cross r 0.5 fast T1 0.270 -> 0.265, T4 0.080 -> 0.084. Quality slightly lower
+(mean against unchanged: fast T1 -2.5e-4, T4 -1.3e-4, det -1.3e-4; cells below igraph's lowest seed 5 / 3 / 3, the
+largest pbmc_T r 0.1 -41.5e-4). Off: worth it only with a renumbering that costs tens of milliseconds on the call's
+threads.
+
+## 29. scanpy's connectivities, and their communities in a vector register (dropped) (`fuzzy_stats.py`; `edits/e10_small.py`; `ab2-8.txt`)
+
+Owner 2026-12-04: the weights are UMAP's fuzzy graph (scanpy's connectivities); anything special for it, without
+losing generality? What these graphs look like (`fuzzy_stats.py`, PBMC68k / heart360 / lung_zoom): rows of median
+19 entries (k = 15 neighbours, both directions), 98 % at most 64, a few hubs up to 280-297; weights in (0, 1], 6.9 %
+exactly 1 (each cell's nearest neighbour), 0.2 % below 0.01; weighted degrees median 5.6 with the lower bound log2(15)
+= 3.91 the construction sets; no diagonal. A row touches very few communities: at r 0.5 a median of 1 (at most 5-6),
+at r 20 a median of 5-9. Agreed with the owner: no separate function, the fast paths inside leiden() chosen per row.
+
+Tried: the communities of a row in one vector register while there are at most 16 (AVX-512) or 8 (AVX2), the
+weights in a 16-entry array, first-met order as the table's (so the same labels; checked on every build here, both
+modes); a row with more spilled into the table. No per-thread table of n entries touched, nothing to clear. Best of
+5 seconds (dev, Zen4):
+
+| graph, r | fast T1 table / AVX-512 / AVX2 | fast T4 table / AVX-512 | det T1 table / AVX-512 / AVX2 |
+|---|---|---|---|
+| heart360 0.5 | 1.904 / 2.253 / 2.224 | 0.536 / 0.613 | 2.531 / 2.803 / 2.812 |
+| heart360 2 | 2.462 / 2.921 / 2.888 | 0.715 / 0.818 | 3.323 / 3.667 / 3.677 |
+| pbmc_cross 0.5 | 0.260 / 0.327 / 0.315 | 0.075 / 0.093 | 0.303 / 0.366 / 0.356 |
+| pbmc_cross 2 | 0.366 / 0.471 / 0.445 | 0.107 / 0.133 | 0.408 / 0.495 / 0.475 |
+| lymph 0.5 | 0.492 / 0.602 / 0.590 | 0.142 / 0.166 | 0.624 / 0.714 / 0.708 |
+| lung_zoom 0.5 | 0.048 / 0.063 / 0.060 | 0.016 / 0.021 | 0.051 / 0.067 / 0.064 |
+
+10-29 % slower everywhere. Each edge waits for the last: compare with the register, turn the match into a lane,
+insert the label (about 10 cycles in a chain), where the table's loads of consecutive edges overlap and their cache
+misses with them. Dropped; the table stays.
+
+The other fuzzy-graph property that pays is order (section 28); the one that would pay more, dropping the 0.2 % of
+weights below 0.01 or storing weights in 16 or 32 bits, changes the objective and is not done.

@@ -18,7 +18,7 @@ VARIANTS = [
     ("k_znver4", ["-march=znver4"]),
 ]
 COMMON = ["-O3", "-std=c++17", "-fopenmp", "-ffp-contract=off", "-fno-math-errno", "-fvisibility=hidden",
-          os.environ.get("ECA_LEIDEN_DEBUG", "-g0")]  # ECA_LEIDEN_DEBUG=-g1 for perf annotate
+          *os.environ.get("ECA_LEIDEN_CFLAGS", "-g0").split()]  # e.g. ECA_LEIDEN_CFLAGS=-g1 for perf annotate
 
 
 class BuildExt(build_ext):

@@ -38,6 +38,7 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #endif
 
 #include "eca_leiden.hpp"
@@ -119,10 +120,27 @@ inline u64 mix(u64 x) {  // splitmix64's finaliser (a bijection)
 inline u64 name(u64 seed, u64 iteration, u64 level, u64 stream) {
     return mix(mix(mix(mix(seed) ^ iteration) ^ level) ^ stream);
 }
-enum : u64 { COLOUR = 1, REFINE = 2 };
+enum : u64 { COLOUR = 1, REFINE = 2, ORDER = 3 };
+// Fast mode: vertices go to the threads in blocks of BLOCK consecutive ids, the blocks in an order from `key` (id order
+// costs quality: docs/experiments.md, section 26)
+constexpr i32 BLOCK = 256;
+inline void blocks(i32 n, u64 key, std::vector<i32>& b) {
+    const i32 nb = (n + BLOCK - 1) / BLOCK;
+    b.resize(nb);
+    std::iota(b.begin(), b.end(), 0);
+    u64 x = key;
+    for (i32 i = nb - 1; i > 0; --i) {
+        x = mix(x);
+        std::swap(b[i], b[x % (u64)(i + 1)]);
+    }
+}
 // Sweeps per level above the input graph's (Params::max_sweeps): communities merging there move as whole vertices,
 // and cutting them short costs quality on small graphs (docs/experiments.md, section 12)
 constexpr int UPPER_SWEEPS = 20;
+// Prefetch distances (docs/experiments.md, section 25): every scan the label of the edge PF ahead, the deterministic
+// mode's orders the row of the vertex PFR ahead
+constexpr i64 PF = 8;
+constexpr size_t PFR = 8;
 constexpr i64 SMALL_SWEEP = 1024;  // fewer vertices to revisit than this: the sweep runs on one thread
 
 struct Seq {  // splitmix64 sequence: one per community being refined (per vertex in the fast mode)
@@ -209,6 +227,7 @@ struct G {  // row u: edges ptr[u] .. end[u] (the input: end = ptr + 1; the aggr
     const W* w;
     double scale;  // 2^shift
     int shift;
+    i64 cap;  // entries in idx / w
     i64 wt(i64 e) const {
         if constexpr (std::is_same_v<W, i64>)
             return w[e];
@@ -220,11 +239,44 @@ struct G {  // row u: edges ptr[u] .. end[u] (the input: end = ptr + 1; the aggr
 // A vector whose resize leaves new elements unset: the big edge arrays are first written by the threads that fill
 // them, in parallel, instead of being zeroed (and faulted in) by one thread
 template <class T>
-struct NoInit : std::allocator<T> {
+struct Big : std::allocator<T> {  // arrays of 1 MB and more on 2 MB pages (docs/experiments.md, section 25)
+    template <class U>
+    struct rebind {
+        using other = Big<U>;
+    };
+    Big() = default;
+    template <class U>
+    Big(const Big<U>&) {}
+#if defined(__linux__)
+    static constexpr size_t H = size_t(2) << 20;
+    T* allocate(size_t k) {
+        const size_t b = k * sizeof(T);
+        if (b < (size_t(1) << 20)) return std::allocator<T>::allocate(k);
+        const size_t r = (b + H - 1) & ~(H - 1);
+        void* p = std::aligned_alloc(H, r);
+        if (!p) throw std::bad_alloc();
+        madvise(p, r, MADV_HUGEPAGE);
+        return (T*)p;
+    }
+    void deallocate(T* p, size_t k) {
+        if (k * sizeof(T) < (size_t(1) << 20))
+            std::allocator<T>::deallocate(p, k);
+        else
+            std::free(p);
+    }
+#endif
+};
+template <class T>
+using Vec = std::vector<T, Big<T>>;
+template <class T>
+struct NoInit : Big<T> {
     template <class U>
     struct rebind {
         using other = NoInit<U>;
     };
+    NoInit() = default;
+    template <class U>
+    NoInit(const NoInit<U>&) {}
     template <class U>
     void construct(U* p) noexcept {
         ::new ((void*)p) U;
@@ -242,7 +294,7 @@ struct Level {  // an aggregate graph; the diagonal holds each part's internal w
     std::vector<i64> ptr, end;
     Buf<i32> idx;
     Buf<i64> w;
-    G<i64> view() const { return {n, ptr.data(), end.data(), idx.data(), w.data(), 1.0, 0}; }
+    G<i64> view() const { return {n, ptr.data(), end.data(), idx.data(), w.data(), 1.0, 0, (i64)idx.size()}; }
 };
 
 // Per-thread scan of the communities around a vertex: slot[c] is c's place in cand/cw, -1 when not met; k of them.
@@ -252,7 +304,8 @@ struct Scratch {
     struct Free {
         void operator()(void* p) const { std::free(p); }
     };
-    std::vector<i32> slot, mark, perm, cc;
+    Vec<i32> slot;
+    std::vector<i32> mark, perm, cc;
     Buf<i32> cand;
     std::unique_ptr<i64[], Free> cwb;
     i64* cw = nullptr;
@@ -306,9 +359,19 @@ struct Scratch {
 //   pick:    edges with map[v] == own, v != skip: a.add(map2[v], weight); the others a.add(skip, 0)
 //   own_sum: the weight of the edges with map[v] == own, v != skip; AVX-512 / AVX2 builds 16 / 8 edges at a time
 //            (gather the labels, compare, masked integer adds: the same sum)
+template <class W>
+inline void pf(const G<W>& g, i64 e, const i32* map) {  // PF edges ahead: the label the scan will look up
+    __builtin_prefetch(&map[g.idx[std::min(e + PF, g.cap - 1)]]);
+}
+template <class W>
+inline void pf_row(const G<W>& g, i32 u) {  // u's row: its first edges
+    __builtin_prefetch(&g.idx[g.ptr[u]]);
+    __builtin_prefetch(&g.w[g.ptr[u]]);
+}
 template <bool Racy, class W>
 inline void scan(const G<W>& g, i64 e, i64 e1, const i32* map, i32 skip, Scratch::Acc& a) {
     for (; e < e1; ++e) {
+        pf(g, e, map);
         const i32 v = g.idx[e];
         const i64 x = g.wt(e);
         a.add(Racy ? ld(map[v]) : map[v], v != skip ? x : 0);
@@ -317,6 +380,7 @@ inline void scan(const G<W>& g, i64 e, i64 e1, const i32* map, i32 skip, Scratch
 template <bool Racy, class W>
 inline void pick(const G<W>& g, i64 e, i64 e1, const i32* map, i32 own, i32 skip, const i32* map2, Scratch::Acc& a) {
     for (; e < e1; ++e) {
+        pf(g, e, map2);
         const i32 v = g.idx[e];
         const bool in = (v != skip) & (map[v] == own);
         const i32 r = Racy ? ld(map2[v]) : map2[v];
@@ -565,6 +629,7 @@ int move_nodes(const G<W> g, const i64* kf, double gf, double tol, int L, bool s
     std::vector<i64> naff(ncol);
     for (i32 c = 0; c < ncol; ++c) naff[c] = cstart[c + 1] - cstart[c];
     auto decide = [&](i64 i, Scratch& s) {
+        if (i + (i64)PFR < n) pf_row(g, order[i + PFR]);
         const i32 u = order[i];  // tgt[u] is -1 here (set below, reset when applied)
         if (!aff[u]) return;
         aff[u] = 0;
@@ -645,13 +710,15 @@ int move_nodes(const G<W> g, const i64* kf, double gf, double tol, int L, bool s
     return sweeps;
 }
 
-// Fast mode: every thread takes vertices in id order (chunks) and moves each as soon as it has decided, on the state
-// it reads at that moment; community totals change by atomic integer additions. One thread: a serial sweep in id order.
+// Fast mode: every thread takes blocks of vertices (blocks(): a new order per sweep) and moves each vertex as soon as it
+// has decided, on the state it reads at that moment; community totals change by atomic integer additions. One thread:
+// a serial sweep, the same for a seed.
 template <class W>
 int move_async(const G<W> g, const i64* kf, double gf, double tol, int L, i32* com, i64* K, char* aff, int T,
-               std::vector<Scratch>& sc, double inv_s) {
+               std::vector<Scratch>& sc, double inv_s, u64 key) {
     const i32 n = g.n;
     int sweeps = 0;
+    std::vector<i32> blk;
     i64 moved = 0, sum = 0;
     bool stop = false;
     double tsw = verbosity() > 1 ? now() : 0;
@@ -659,8 +726,11 @@ int move_async(const G<W> g, const i64* kf, double gf, double tol, int L, i32* c
     {
         Scratch& s = sc[omp_get_thread_num()];
         for (int sw = 0; sw < L; ++sw) {
-#pragma omp for schedule(dynamic, 256) reduction(+ : moved, sum)
-            for (i32 u = 0; u < n; ++u) {
+#pragma omp single
+            blocks(n, mix(key ^ (u64)sw), blk);
+#pragma omp for schedule(dynamic, 1) reduction(+ : moved, sum)
+            for (size_t q = 0; q < blk.size(); ++q)
+            for (i32 u = blk[q] * BLOCK, u1 = std::min(n, u + BLOCK); u < u1; ++u) {
                 if (!ld(aff[u])) continue;
                 st(aff[u], (char)0);
                 double x;
@@ -747,7 +817,14 @@ void refine(const G<W> g, const i64* kf, double gf, double theta, u64 key, const
             Seq rng{mix(key ^ (u64)c)};
             s.perm.assign(mem.begin() + a, mem.begin() + z);
             for (i64 i = (i64)s.perm.size() - 1; i > 0; --i) std::swap(s.perm[i], s.perm[rng.next() % (u64)(i + 1)]);
-            for (const i32 u : s.perm) {
+            for (size_t j = 0; j < s.perm.size(); ++j) {
+                const i32 u = s.perm[j];
+                if (j + PFR < s.perm.size()) {
+                    const i32 v = s.perm[j + PFR];
+                    pf_row(g, v);
+                    __builtin_prefetch(&R[v]);
+                    __builtin_prefetch(&cext[v]);
+                }
                 const i32 d = R[u];
                 if (size[d] != 1) continue;
                 const i64 ku = Kr[d];
@@ -796,7 +873,7 @@ void refine(const G<W> g, const i64* kf, double gf, double theta, u64 key, const
     }
 }
 
-// Fast mode: all vertices at once, in id order (chunks), each with its own random sequence. u's part is u until u
+// Fast mode: all vertices at once, in blocks (blocks()), each with its own random sequence. u's part is u until u
 // moves (only u moves u). Leaving: size[u] 1 -> 0, which fails when somebody joined u meanwhile; joining: size[r]
 // s -> s + 1 for s > 0, which fails when r's own vertex left meanwhile (then u goes back). So a part never loses its
 // founder after it was joined, and every part stays connected. Totals of parts change by atomic integer additions.
@@ -805,11 +882,14 @@ void refine_async(const G<W> g, const i64* kf, double gf, double theta, u64 key,
                   i32* R, i64* Kr, i32* size, i64* cext, int T, std::vector<Scratch>& sc) {
     const i32 n = g.n;
     refine_init(g, kf, P, R, Kr, size, cext, T);
+    std::vector<i32> blk;
+    blocks(n, mix(key ^ ORDER), blk);
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Scratch& s = sc[omp_get_thread_num()];
-#pragma omp for schedule(dynamic, 256)
-        for (i32 u = 0; u < n; ++u) {
+#pragma omp for schedule(dynamic, 1)
+        for (size_t q = 0; q < blk.size(); ++q)
+        for (i32 u = blk[q] * BLOCK, u1 = std::min(n, u + BLOCK); u < u1; ++u) {
             if (ld(size[u]) != 1) continue;
             const i32 c = P[u];
             const i64 St = K[c];
@@ -1045,14 +1125,12 @@ i32 distinct(i32 n, const i32* lab, std::vector<char>& seen, int T) {
 
 }  // namespace
 
+namespace {
+// The communities of a graph (q: a label < n per vertex); the caller has pinned the threads
 template <class W>
-Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out) {
-    const double t0 = now();
+void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, std::vector<i32>& q, Stats& st) {
     const int T = std::max(1, p.threads);
-    const Pin pin(p.pin ? T : 1);
     const bool det = p.deterministic;
-    Stats st;
-    if (n <= 0) return st;
 
     // fixed point: the largest power of two that keeps 2m below 2^61
     std::vector<double> k(n);
@@ -1064,14 +1142,14 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
     }
     double two_m_d = 0;
     for (i32 u = 0; u < n; ++u) two_m_d += k[u];
-    std::vector<i32> q(n);
+    q.resize(n);
     std::iota(q.begin(), q.end(), 0);
     if (two_m_d > 0) {
         int e2;
         std::frexp(two_m_d, &e2);
         const int shift = std::min(1000, std::max(-1000, 61 - e2));  // G::shift; scale = 2^shift
         const double scale = std::ldexp(1.0, shift), inv_s = std::ldexp(1.0, -shift);
-        const G<W> g0{n, ptr, ptr + 1, idx, w, scale, shift};
+        const G<W> g0{n, ptr, ptr + 1, idx, w, scale, shift, ptr[n]};
         std::vector<i64> kf0(n);
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
         for (i32 u = 0; u < n; ++u) {
@@ -1088,11 +1166,13 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
             std::vector<Scratch> sc(T);
 #pragma omp parallel for schedule(static, 1) num_threads(team(T)) if (T > 1)
             for (int t = 0; t < T; ++t) sc[t].init(n);  // each thread touches its own arrays first
-            std::vector<i32> com(n), tgt, col, order(n), P(n), R(n), size(n), newid(n), map(n), init(n), mem(n), ren,
-                comms;
-            std::vector<i64> K(n), cstart, cstart0, off, kf, kf_next, Kr(n), cext(n);
+            Vec<i32> com(n), P(n), R(n), size(n), newid(n), map(n), init(n), tgt;
+            std::vector<i32> col, order(n), mem(n), ren, comms;
+            Vec<i64> K(n), Kr(n), cext(n);
+            std::vector<i64> cstart, cstart0, off, kf, kf_next;
             std::vector<i32> order0, col0;
-            std::vector<char> aff(n), seen;
+            Vec<char> aff(n);
+            std::vector<char> seen;
             std::vector<double> gv;
             if (det) {
                 tgt.resize(n);
@@ -1149,7 +1229,7 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
                                        ? move_nodes(g, kf.data(), gf, tol, L, serial, col.data(), com.data(), K.data(),
                                                     aff.data(), tgt.data(), gv.data(), order, cstart, T, sc, inv_s)
                                        : move_async(g, kf.data(), gf, tol, L, com.data(), K.data(), aff.data(), T, sc,
-                                                    inv_s);
+                                                    inv_s, name(p.seed, (u64)it, (u64)lvl, ORDER));
                     st.sweeps += sw;
                     ++st.levels;
                     const double tm = now();
@@ -1196,7 +1276,10 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
             }
         }
     }
-    // labels by community size, largest first; ties by lowest vertex
+}
+
+// labels by community size, largest first; ties by lowest vertex
+void canonical(i32 n, const i32* q, i32* out) {
     std::vector<i64> cnt(n, 0);
     std::vector<i32> first(n, n), ids;
     for (i32 u = 0; u < n; ++u) {
@@ -1210,6 +1293,20 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
     std::vector<i32> lab(n);
     for (size_t i = 0; i < ids.size(); ++i) lab[ids[i]] = (i32)i;
     for (i32 u = 0; u < n; ++u) out[u] = lab[q[u]];
+}
+
+}  // namespace
+
+template <class W>
+Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out) {
+    const double t0 = now();
+    const int T = std::max(1, p.threads);
+    const Pin pin(p.pin ? T : 1);
+    Stats st;
+    if (n <= 0) return st;
+    std::vector<i32> q;
+    partition(n, ptr, idx, w, p, q, st);
+    canonical(n, q.data(), out);
     st.seconds = now() - t0;
     return st;
 }
