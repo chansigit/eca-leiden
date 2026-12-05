@@ -1096,6 +1096,8 @@ template <class W>
 void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, std::vector<i32>& q, Stats& st) {
     const int T = std::max(1, p.threads);
     const bool det = p.deterministic;
+    const double t0 = now();
+    double tw = 0, ta = 0, tlv = 0;
 
     // fixed point: the largest power of two that keeps 2m below 2^61
     std::vector<double> k(n);
@@ -1124,6 +1126,7 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
         }
         i64 two_m = 0;
         for (i32 u = 0; u < n; ++u) two_m += kf0[u];
+        tw = now();
         if (two_m > 0) {
             const double gf = p.resolution / (double)two_m;
             const double theta = p.randomness * scale;
@@ -1145,6 +1148,7 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                 gv.resize(n);
             }
             Level lv[2];
+            ta = now();
 
             for (int it = 0; it < std::max(1, p.iterations); ++it) {
                 kf = kf0;
@@ -1204,6 +1208,7 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                                      "eca-leiden: it %d level %d: %d vertices, %lld edges, %d colours, %d sweeps, %d communities",
                                      it, lvl, nl, (long long)edges(g), ncol, sw, nP);
                     if (nP == nl) {
+                        tlv += now() - tl;
                         if (verbose()) std::fprintf(stderr, ", %.3fs\n", now() - tl);
                         return true;
                     }
@@ -1228,6 +1233,7 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                     std::copy(init.begin(), init.begin() + dst.n, com.begin());
                     kf.swap(kf_next);
                     tol /= p.tolerance_drop;
+                    tlv += now() - tl;
                     if (verbose())
                         std::fprintf(stderr, ", %d parts, %.3fs (colour %.3f, move %.3f, refine %.3f, aggregate %.3f)\n",
                                      nR, now() - tl, tc - tl, tm - tc, tr - tm, now() - tr);
@@ -1239,6 +1245,9 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
                 for (i32 u = 0; u < n; ++u) q[u] = com[map[u]];
             }
+            if (verbose())
+                std::fprintf(stderr, "eca-leiden: weights %.3f, arrays %.3f, levels %.3f, between levels %.3f\n", tw - t0,
+                             ta - tw, tlv, now() - ta - tlv);
         }
     }
 }
@@ -1271,8 +1280,10 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
     if (n <= 0) return st;
     std::vector<i32> q;
     partition(n, ptr, idx, w, p, q, st);
+    const double tp = now();
     canonical(n, q.data(), out);
     st.seconds = now() - t0;
+    if (verbose()) std::fprintf(stderr, "eca-leiden: partition %.3f, canonical %.3f\n", tp - t0, st.seconds - (tp - t0));
     return st;
 }
 

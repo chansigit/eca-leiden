@@ -715,3 +715,26 @@ slower at r 2 (0.532 / 0.397 s, three iterations against one), with higher modul
 against 0.735-0.741; igraph 0.759). The plan's target (16 threads, PBMC68k r 0.5 faster than GVE at igraph's quality)
 is met. Deterministic labels identical at 1-16 threads on all 14 graph-resolution pairs. Single runs on a shared node
 move by 10-20 % (PBMC68k r 2 det T4: 0.248 s in `speed4`, 0.341 s here), so compare within one table only.
+
+## 32. Outside the levels: memory per call (`prof5.sh`, `prof6.sh`, `prof7.sh`, `t12.py`, `faults.py`; `keep-dev.txt`)
+
+Per level on 16 CPUs (Xeon 5118, heart360 r 0.5, fast mode, `prof5`): local moving 0.159 s, refinement 0.117 s,
+aggregation 0.091 s, each 6-7 times faster than on one thread; the input check (Python + C++) 0.008 s of 0.420 s
+(2 %; sharing it among calls is not worth an API). About 0.05 s lay outside the levels on one thread and on 16 alike.
+Verbose timing marks around the levels (kept: `weights / arrays / levels / between levels` and `partition /
+canonical` lines) split it (`prof6`, 16 threads, three calls): weights 0.004, arrays 0.009-0.016, between levels
+0.004-0.006, canonical 0.002, and 0.028-0.029 s after the last level: the destructors giving the call's memory back
+(0.019 s on one thread, 0.026 s on four). Each call takes and touches 180-215 MB fresh on heart360 (45,000-63,000
+minor page faults; 25-38 MB, 6,300-9,600 faults on PBMC68k), and a first write to a 4 KB page costs 2.2 us on this
+Xeon (1.06 us on dev Zen4). At 16 threads 46 MB of it is the threads' own label tables (slot and mark, n entries
+each per thread).
+
+What keeping the memory between calls would gain, measured without touching the code: glibc told not to give memory
+back (`GLIBC_TUNABLES=glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=2^40`), five calls in a row. dev, best of
+4: heart360 T1 1.947 -> 1.890 s, T4 0.553 -> 0.529 s; PBMC68k T1 0.266 -> 0.256 s, T4 0.080 -> 0.077 s, page faults 0
+from the second call on. Xeon 5118, 16 CPUs, two passes each: heart360 T16 0.406 -> 0.366-0.369 s when the faults
+were gone (glibc's heap still faulted 11,000-73,000 pages in some calls there, so those calls gained less), T1
+2.544 -> 2.448 s; PBMC68k T16 0.073 -> 0.069 s, T4 0.179 -> 0.174 s. So about 10 % at 16 threads on the large graph
+and 3-5 % on PBMC68k, from the second call on the same graph only; the first call gains nothing. Not done (yet): a
+work area kept by the library for the calls of one `leiden_many` (and one passed in by a caller for a search) is the
+way to get it without glibc settings; the process-wide glibc setting is not for a library to make.
