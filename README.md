@@ -28,6 +28,17 @@ below resolution 1 and 3 from resolution 1 on (`default_iterations`). `randomnes
 `tolerance` (1e-4, modularity units, divided by `tolerance_drop` at each further level) and `max_sweeps` (6 on the input graph;
 20 on the aggregate graphs) bound each level's local moving.
 
+Calls in a row on one graph (a search over resolutions) can share a work area, so that each call after the first
+finds its arrays already in memory instead of taking new memory and giving it back:
+
+```python
+ws = eca_leiden.Workspace()     # holds about the largest call's memory until deleted; one call at a time
+for r in (0.5, 1.0, 2.0):
+    labels = eca_leiden.leiden(adata.obsp["connectivities"], r, num_threads=8, workspace=ws)
+```
+
+The labels are the same with or without it. `leiden_many` uses one per group of threads by itself.
+
 ## The algorithm
 
 Original Leiden as igraph runs it: local moving, refinement (only well-connected vertices move, into a part chosen

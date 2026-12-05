@@ -30,9 +30,17 @@ struct Stats {
     double seconds = 0;
 };
 
-// n vertices, symmetric CSR (ptr: n+1 offsets, idx, w >= 0). out: n labels, 0 = largest community.
+// A work area: the arrays of a call, kept for the next one (no new memory to map, nothing given back in between;
+// about 10 % on a 360,000-vertex graph at 16 threads, docs/experiments.md 32). Holds the largest call's memory until
+// work_free. One call at a time.
+struct Work;
+Work* work_new();
+void work_free(Work* w);
+
+// n vertices, symmetric CSR (ptr: n+1 offsets, idx, w >= 0). out: n labels, 0 = largest community. work: nullptr
+// (the call's own arrays) or a work area.
 template <class W>
-Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out);
+Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out, Work* work = nullptr);
 
 // Input check, on threads: 0 fine, 5 a row not strictly increasing (unsorted or duplicates), 4 an index out of
 // [0, n), 3 a weight not finite, 2 a negative weight, 1 not symmetric (an edge whose mirror is missing or has another

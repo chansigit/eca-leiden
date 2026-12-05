@@ -175,3 +175,24 @@ def test_leiden_many_is_leiden_one_by_one():
         assert (lab == el.leiden(a, r, seed=4, num_threads=1)).all()
     with pytest.raises(ValueError):
         el.leiden_many(a, [1.0, 0.0], num_threads=2)
+
+
+def test_workspace_same_labels():
+    """A Workspace kept across calls (other graphs, sizes, threads, modes, builds) changes no label."""
+    from eca_leiden import _core
+
+    big, small, ring = knn_graph(3000), knn_graph(500, seed=1), ring_of_cliques()
+    ws = el.Workspace()
+    here = _core.build()
+    runs = [b for b in ("sse2", "avx2", "avx512") if _core.use_build(b)]
+    try:
+        for b in runs:
+            _core.use_build(b)
+            for a, r, t, det in [(big, 2.0, 3, True), (small, 0.5, 1, False), (ring, 1.0, 2, True), (big, 0.5, 1, False),
+                                 (big, 1.0, 4, True), (small, 3.0, 2, True)]:
+                ref = el.leiden(a, r, seed=6, num_threads=t, deterministic=det)
+                assert np.array_equal(el.leiden(a, r, seed=6, num_threads=t, deterministic=det, workspace=ws), ref), (b, r, t)
+    finally:
+        _core.use_build(here)
+    with pytest.raises(TypeError):
+        el.leiden(small, 1.0, num_threads=1, workspace=object())

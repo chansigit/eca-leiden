@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <type_traits>
 #include <vector>
@@ -274,14 +275,27 @@ struct Scratch {
     Buf<i32> cand;
     std::unique_ptr<i64[], Free> cwb;
     i64* cw = nullptr;
+    size_t ncw = 0;
     i32 k = 0;
     std::vector<double> cg, cum;
-    void init(i32 n) {
-        slot.assign(n, -1);
-        mark.assign((size_t)n + 1, -1);
-        cand.resize((size_t)n + 1);
-        cwb.reset((i64*)std::calloc((size_t)n + 1, sizeof(i64)));
+    // Room for labels < n. A kept Scratch (Work) only grows: slot is -1 and cw 0 everywhere between scans (clear()),
+    // and colour() fills mark itself; fresh: after a call that did not finish, which may have left a scan open.
+    void init(i32 n, bool fresh) {
+        const size_t m = (size_t)n + 1;
+        if (fresh) {
+            slot.assign(std::max(slot.size(), m), -1);
+            ncw = 0;
+        } else if (slot.size() < m)
+            slot.resize(m, -1);
+        if (mark.size() < m) mark.resize(m, -1);
+        if (cand.size() < m) cand.resize(m);
+        if (ncw < m) {
+            cwb.reset((i64*)std::calloc(m, sizeof(i64)));
+            if (!cwb) throw std::bad_alloc();
+            ncw = m;
+        }
         cw = cwb.get();
+        k = 0;
     }
     struct Acc {  // a scan's working copy: local, so the compiler keeps it in registers
         i32* __restrict slot;
@@ -1090,17 +1104,36 @@ i32 distinct(i32 n, const i32* lab, std::vector<char>& seen, int T) {
 
 }  // namespace
 
+// Every array of a call. leiden() makes one per call unless the caller passes one to keep (work_new): then the next
+// call finds the memory mapped, and resize() only grows it (no array here needs zeroing: each is written before it is
+// read, or zeroed where it is used). One call at a time.
+struct Work {
+    std::vector<Scratch> sc;
+    std::vector<double> k, gv;
+    std::vector<i64> kf0, K, Kr, cext, cstart, cstart0, off, kf, kf_next, cnt;
+    std::vector<i32> q, com, P, R, size, newid, map, init, tgt, col, order, mem, ren, comms, order0, col0, first, ids,
+        lab;
+    std::vector<char> aff, seen;
+    Level lv[2];
+    bool done = true;  // false while a call runs: one that did not finish (bad_alloc) may have left a scan open
+};
+
+void* work_new() { return new Work; }
+void work_free(void* w) { delete static_cast<Work*>(w); }
+
 namespace {
-// The communities of a graph (q: a label < n per vertex); the caller has pinned the threads
+// The communities of a graph (wk.q: a label < n per vertex); the caller has pinned the threads
 template <class W>
-void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, std::vector<i32>& q, Stats& st) {
+void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, Work& wk, Stats& st) {
     const int T = std::max(1, p.threads);
     const bool det = p.deterministic;
     const double t0 = now();
     double tw = 0, ta = 0, tlv = 0;
+    auto& q = wk.q;
 
     // fixed point: the largest power of two that keeps 2m below 2^61
-    std::vector<double> k(n);
+    auto& k = wk.k;
+    k.resize(n);
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
     for (i32 u = 0; u < n; ++u) {
         double x = 0;
@@ -1117,7 +1150,8 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
         const int shift = std::min(1000, std::max(-1000, 61 - e2));  // G::shift; scale = 2^shift
         const double scale = std::ldexp(1.0, shift), inv_s = std::ldexp(1.0, -shift);
         const G<W> g0{n, ptr, ptr + 1, idx, w, scale, shift, ptr[n]};
-        std::vector<i64> kf0(n);
+        auto& kf0 = wk.kf0;
+        kf0.resize(n);
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
         for (i32 u = 0; u < n; ++u) {
             i64 x = 0;
@@ -1131,23 +1165,30 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
             const double gf = p.resolution / (double)two_m;
             const double theta = p.randomness * scale;
 
-            std::vector<Scratch> sc(T);
+            auto& sc = wk.sc;
+            if (sc.size() < (size_t)T) sc.resize(T);
+            const bool fresh = !wk.done;
+            wk.done = false;
 #pragma omp parallel for schedule(static, 1) num_threads(team(T)) if (T > 1)
-            for (int t = 0; t < T; ++t) sc[t].init(n);  // each thread touches its own arrays first
-            std::vector<i32> com(n), P(n), R(n), size(n), newid(n), map(n), init(n), tgt;
-            std::vector<i32> col, order(n), mem(n), ren, comms;
-            std::vector<i64> K(n), Kr(n), cext(n);
-            std::vector<i64> cstart, cstart0, off, kf, kf_next;
-            std::vector<i32> order0, col0;
-            std::vector<char> aff(n);
-            std::vector<char> seen;
-            std::vector<double> gv;
+            for (int t = 0; t < T; ++t) sc[t].init(n, fresh);  // each thread touches its own arrays first
+            auto &com = wk.com, &P = wk.P, &R = wk.R, &size = wk.size, &newid = wk.newid, &map = wk.map,
+                 &init = wk.init, &tgt = wk.tgt, &col = wk.col, &order = wk.order, &mem = wk.mem, &ren = wk.ren,
+                 &comms = wk.comms, &order0 = wk.order0, &col0 = wk.col0;
+            auto &K = wk.K, &Kr = wk.Kr, &cext = wk.cext, &cstart = wk.cstart, &cstart0 = wk.cstart0, &off = wk.off,
+                 &kf = wk.kf, &kf_next = wk.kf_next;
+            auto& aff = wk.aff;
+            auto& seen = wk.seen;
+            auto& gv = wk.gv;
+            auto& lv = wk.lv;
+            for (auto* x : {&com, &P, &R, &size, &newid, &map, &init, &order, &mem}) x->resize(n);
+            for (auto* x : {&K, &Kr, &cext}) x->resize(n);
+            aff.resize(n);
+            cstart0.clear();  // level 0's colouring: this graph's, made in the first iteration
             if (det) {
                 tgt.resize(n);
                 col.resize(n);
                 gv.resize(n);
             }
-            Level lv[2];
             ta = now();
 
             for (int it = 0; it < std::max(1, p.iterations); ++it) {
@@ -1250,12 +1291,17 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                              ta - tw, tlv, now() - ta - tlv);
         }
     }
+    wk.done = true;
 }
 
 // labels by community size, largest first; ties by lowest vertex
-void canonical(i32 n, const i32* q, i32* out) {
-    std::vector<i64> cnt(n, 0);
-    std::vector<i32> first(n, n), ids;
+void canonical(i32 n, const i32* q, i32* out, Work& wk) {
+    auto& cnt = wk.cnt;
+    auto &first = wk.first, &ids = wk.ids, &lab = wk.lab;
+    cnt.assign(n, 0);
+    first.assign(n, n);
+    ids.clear();
+    lab.resize(n);
     for (i32 u = 0; u < n; ++u) {
         ++cnt[q[u]];
         first[q[u]] = std::min(first[q[u]], u);
@@ -1264,7 +1310,6 @@ void canonical(i32 n, const i32* q, i32* out) {
         if (cnt[c]) ids.push_back(c);
     std::sort(ids.begin(), ids.end(),
               [&](i32 a, i32 b) { return cnt[a] != cnt[b] ? cnt[a] > cnt[b] : first[a] < first[b]; });
-    std::vector<i32> lab(n);
     for (size_t i = 0; i < ids.size(); ++i) lab[ids[i]] = (i32)i;
     for (i32 u = 0; u < n; ++u) out[u] = lab[q[u]];
 }
@@ -1272,16 +1317,17 @@ void canonical(i32 n, const i32* q, i32* out) {
 }  // namespace
 
 template <class W>
-Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out) {
+Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out, void* work) {
     const double t0 = now();
     const int T = std::max(1, p.threads);
     const Pin pin(p.pin ? T : 1);
     Stats st;
     if (n <= 0) return st;
-    std::vector<i32> q;
-    partition(n, ptr, idx, w, p, q, st);
+    std::unique_ptr<Work> own(work ? nullptr : new Work);
+    Work& wk = work ? *static_cast<Work*>(work) : *own;
+    partition(n, ptr, idx, w, p, wk, st);
     const double tp = now();
-    canonical(n, q.data(), out);
+    canonical(n, wk.q.data(), out, wk);
     st.seconds = now() - t0;
     if (verbose()) std::fprintf(stderr, "eca-leiden: partition %.3f, canonical %.3f\n", tp - t0, st.seconds - (tp - t0));
     return st;
@@ -1344,8 +1390,8 @@ int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads) {
 
 template int check<float>(i32, const i64*, const i32*, const float*, int);
 template int check<double>(i32, const i64*, const i32*, const double*, int);
-template Stats leiden<float>(i32, const i64*, const i32*, const float*, const Params&, i32*);
-template Stats leiden<double>(i32, const i64*, const i32*, const double*, const Params&, i32*);
+template Stats leiden<float>(i32, const i64*, const i32*, const float*, const Params&, i32*, void*);
+template Stats leiden<double>(i32, const i64*, const i32*, const double*, const Params&, i32*, void*);
 template double quality<float>(i32, const i64*, const i32*, const float*, const i32*, double);
 template double quality<double>(i32, const i64*, const i32*, const double*, const i32*, double);
 

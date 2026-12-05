@@ -738,3 +738,29 @@ were gone (glibc's heap still faulted 11,000-73,000 pages in some calls there, s
 and 3-5 % on PBMC68k, from the second call on the same graph only; the first call gains nothing. Not done (yet): a
 work area kept by the library for the calls of one `leiden_many` (and one passed in by a caller for a search) is the
 way to get it without glibc settings; the process-wide glibc setting is not for a library to make.
+
+## 33. Workspace: a call's memory kept for the next (`edits/e12_work.py`; `faults2.py` -> `work-dev*.txt`, `prof8-54772294.log`)
+
+Owner 2026-12-04: do it (section 32). Every array of a call (the threads' label tables, the per-vertex arrays, the two
+aggregate levels, the canonical labelling's) now lives in one `Work`; `leiden()` makes one per call unless the caller
+passes `eca_leiden.Workspace()`, which keeps it until deleted; `leiden_many` uses one per group of threads. Kept arrays
+only grow; none needs zeroing (each is written before it is read, or zeroed where it is used); the deterministic
+mode's level-0 colouring cache is cleared per call; a call that did not finish leaves the label tables rebuilt by the
+next. A work area belongs to the build that made it (a build switch makes a new one). One call at a time (a second
+raises RuntimeError). Labels identical with and without, on every build (dev Zen4: 6 builds x 3 graphs; Xeon: 5 x 2,
+`builds_same.py` against b26f20e) and in the test (one Workspace across three graphs, thread counts, both modes, three
+builds).
+
+Calls alternating without / with one Workspace, 8 pairs, fast mode r 0.5, median (best):
+
+| graph | dev Zen4 T1 | dev T4 | Xeon 5118 T1 | Xeon T4 | Xeon T16 |
+|---|---|---|---|---|---|
+| heart360 | 1.999 -> 1.913 (1.978 -> 1.898) | 0.562 -> 0.543 (0.543 -> 0.533) | 3.219 -> 3.140 | 1.325 -> 1.252 | 0.453 -> 0.407 (0.433 -> 0.384) |
+| PBMC68k | 0.269 -> 0.257 | 0.083 -> 0.076 | 0.469 -> 0.455 | 0.211 -> 0.201 | 0.091 -> 0.079 (0.086 -> 0.076) |
+| lymph | | | 0.805 -> 0.781 | 0.370 -> 0.361 | 0.142 -> 0.120 (0.135 -> 0.118) |
+
+So 10-15 % at 16 threads, 2-7 % at 4, 3-4 % at 1 (this Xeon node was busier than `speed5`'s: heart T1 3.2 s
+against 2.6 s; the pairs compare within it). On dev the calls with a Workspace take no page faults from the second
+on (some 12,000 when an aggregate level outgrows its array once). On the two-socket Xeon they still take 0-68,000
+minor faults per call: the kernel's NUMA balancing unmaps pages to sample where they are used (hinting faults, no
+zeroing); the single-socket dev node shows none.

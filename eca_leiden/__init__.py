@@ -15,9 +15,10 @@ import scipy.sparse as sp
 from . import _core
 
 __version__ = "0.1.0"
-__all__ = ["leiden", "leiden_many", "quality", "default_iterations", "build"]
+__all__ = ["leiden", "leiden_many", "quality", "default_iterations", "build", "Workspace"]
 
 build = _core.build  # the C++ core's build in use (one per CPU family; ECA_LEIDEN_ARCH=<name> forces one)
+Workspace = _core.Workspace
 
 
 def default_iterations(resolution):
@@ -59,7 +60,7 @@ def _graph(adjacency, threads=1):
 
 def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads, randomness=0.01,
            tolerance=1e-4, tolerance_drop=10.0, max_sweeps=6, serial_below=2048, pin_threads=True,
-           deterministic=False, return_stats=False):
+           deterministic=False, workspace=None, return_stats=False):
     """Leiden communities of a symmetric weighted graph (scipy sparse; scanpy's obsp["connectivities"]).
 
     Optimises modularity with a resolution parameter, as scanpy's sc.tl.leiden(flavor="igraph") and
@@ -73,10 +74,13 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
     colour, refinement one community per thread). False (default): faster; threads move vertices as soon as they
     have decided, and refine all vertices at once, so several threads may give other labels from run to run (one
     thread: same seed, same labels).
+    workspace: a Workspace to keep this call's memory for the next calls given the same one (calls in a row on one
+    graph: a search over resolutions); the labels are the same with or without.
     """
     opt = _options(resolution, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
                    serial_below, deterministic)
-    labels, stats = _run(_graph(adjacency, num_threads), resolution, int(num_threads), bool(pin_threads), opt)
+    labels, stats = _run(_graph(adjacency, num_threads), resolution, int(num_threads), bool(pin_threads), opt,
+                         workspace)
     return (labels, dict(zip(("levels", "sweeps", "seconds"), stats))) if return_stats else labels
 
 
@@ -86,7 +90,8 @@ def leiden_many(adjacency, resolutions, *, n_iterations=None, seed=0, num_thread
     (or one thread per resolution) the labels leiden() gives for each. The threads are shared out among the resolutions (one each when there are at least as many
     resolutions as threads), so they run at once; a single run uses many threads only partly (docs/experiments.md,
     section 10). With pinning (num_threads == the caller's CPUs) each group of threads gets its own CPUs.
-    Memory: one run's working arrays (about 150 bytes per vertex) per resolution running at once."""
+    Memory: one run's working arrays (about 150 bytes per vertex) per resolution running at once, each group's
+    kept for its next resolution (Workspace)."""
     rs = [float(r) for r in resolutions]
     opts = {r: _options(r, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
                         serial_below, deterministic) for r in rs}
@@ -102,8 +107,9 @@ def leiden_many(adjacency, resolutions, *, n_iterations=None, seed=0, num_thread
     def work(i):
         if pin:  # this thread only (Linux): the run pins its threads inside these CPUs
             os.sched_setaffinity(0, cpus[sum(sizes[:i]):sum(sizes[:i + 1])])
+        ws = Workspace()
         for r in todo:  # next() on a shared iterator is atomic under the GIL
-            out[r] = _run(g, r, sizes[i], pin, opts[r])[0]
+            out[r] = _run(g, r, sizes[i], pin, opts[r], ws)[0]
 
     with ThreadPoolExecutor(k) as ex:
         for f in [ex.submit(work, i) for i in range(k)]:
@@ -124,11 +130,11 @@ def _options(resolution, n_iterations, num_threads, seed, randomness, tolerance,
             int(serial_below), bool(deterministic))
 
 
-def _run(g, resolution, threads, pin, opt):
+def _run(g, resolution, threads, pin, opt, workspace=None):
     it, seed, randomness, tolerance, tolerance_drop, max_sweeps, serial_below, det = opt
     ptr, idx, w, n = g
     return _core.run(ptr, idx, w, n, float(resolution), it, seed, threads, randomness, tolerance, tolerance_drop,
-                     max_sweeps, serial_below, pin, det)
+                     max_sweeps, serial_below, pin, det, workspace)
 
 
 def quality(adjacency, labels, resolution=1.0):

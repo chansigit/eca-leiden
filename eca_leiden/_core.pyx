@@ -24,7 +24,13 @@ cdef extern from "eca_leiden.hpp" namespace "el":
         int levels, sweeps
         double seconds
 
-    Stats leiden[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, const Params& p, int32_t* out) nogil
+    cdef cppclass CWork "el::Work":
+        pass
+
+    CWork* work_new() except +
+    void work_free(CWork* w)
+    Stats leiden[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, const Params& p, int32_t* out,
+                    CWork* work) except + nogil
     int check[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, int threads) nogil
     double quality[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, const int32_t* labels,
                       double resolution) nogil
@@ -32,9 +38,26 @@ cdef extern from "eca_leiden.hpp" namespace "el":
     cbool use_arch(const char* name)
 
 
+cdef class Workspace:
+    """The memory of one call kept for the next: pass the same Workspace to calls in a row (several resolutions, a
+    search) and they find their arrays mapped instead of taking new memory and giving it back (about 10 % on a
+    360,000-cell graph at 16 threads; 3-5 % on PBMC68k; nothing for the first call). It holds about the largest
+    call's memory (some 150 bytes per vertex, plus the first aggregate graph: 12 bytes per edge) until deleted. One
+    call at a time: a second call while one runs raises RuntimeError."""
+    cdef CWork* p
+    cdef bint busy
+
+    def __cinit__(self):
+        self.p = work_new()
+        self.busy = False
+
+    def __dealloc__(self):
+        work_free(self.p)
+
+
 def run(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, double resolution, int iterations,
         uint64_t seed, int threads, double randomness, double tolerance, double tolerance_drop, int max_sweeps,
-        int32_t serial_below, bint pin, bint deterministic):
+        int32_t serial_below, bint pin, bint deterministic, Workspace work=None):
     """Labels (int32, 0 = largest community) and (levels, sweeps, seconds). w: float32 or float64, C-contiguous."""
     cdef Params p
     p.resolution = resolution
@@ -54,14 +77,26 @@ def run(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, double res
     cdef const double[::1] wd
     cdef Stats st
     cdef int32_t* op = &o[0] if n > 0 else NULL
-    if w.dtype == np.float32:
-        wf = w
-        with nogil:
-            st = leiden[float](n, &ptr[0], &idx[0] if idx.shape[0] else NULL, &wf[0] if wf.shape[0] else NULL, p, op)
-    else:
-        wd = w
-        with nogil:
-            st = leiden[double](n, &ptr[0], &idx[0] if idx.shape[0] else NULL, &wd[0] if wd.shape[0] else NULL, p, op)
+    cdef CWork* wp = NULL
+    if work is not None:
+        if work.busy:  # checked and set under the GIL
+            raise RuntimeError("this Workspace is in use by another call")
+        work.busy = True
+        wp = work.p
+    try:
+        if w.dtype == np.float32:
+            wf = w
+            with nogil:
+                st = leiden[float](n, &ptr[0], &idx[0] if idx.shape[0] else NULL, &wf[0] if wf.shape[0] else NULL, p,
+                                   op, wp)
+        else:
+            wd = w
+            with nogil:
+                st = leiden[double](n, &ptr[0], &idx[0] if idx.shape[0] else NULL, &wd[0] if wd.shape[0] else NULL,
+                                    p, op, wp)
+    finally:
+        if work is not None:
+            work.busy = False
     return out, (st.levels, st.sweeps, st.seconds)
 
 

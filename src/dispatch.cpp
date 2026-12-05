@@ -14,7 +14,9 @@ namespace el {
 #define EL_DECLARE(ns)                                                                                                \
     namespace ns {                                                                                                    \
     template <class W>                                                                                                \
-    Stats leiden(i32, const i64*, const i32*, const W*, const Params&, i32*);                                         \
+    Stats leiden(i32, const i64*, const i32*, const W*, const Params&, i32*, void*);                                  \
+    void* work_new();                                                                                                 \
+    void work_free(void*);                                                                                            \
     template <class W>                                                                                                \
     int check(i32, const i64*, const i32*, const W*, int);                                                            \
     template <class W>                                                                                                \
@@ -30,16 +32,18 @@ EL_DECLARE(k_znver4)
 namespace {
 struct Variant {
     const char* name;
-    Stats (*lf)(i32, const i64*, const i32*, const float*, const Params&, i32*);
-    Stats (*ld)(i32, const i64*, const i32*, const double*, const Params&, i32*);
+    Stats (*lf)(i32, const i64*, const i32*, const float*, const Params&, i32*, void*);
+    Stats (*ld)(i32, const i64*, const i32*, const double*, const Params&, i32*, void*);
     int (*cf)(i32, const i64*, const i32*, const float*, int);
     int (*cd)(i32, const i64*, const i32*, const double*, int);
     double (*qf)(i32, const i64*, const i32*, const float*, const i32*, double);
     double (*qd)(i32, const i64*, const i32*, const double*, const i32*, double);
+    void* (*wnew)();
+    void (*wfree)(void*);
 };
 #define EL_VARIANT(ns, nm)                                                                                            \
     {nm, ns::leiden<float>, ns::leiden<double>, ns::check<float>, ns::check<double>, ns::quality<float>,             \
-     ns::quality<double>}
+     ns::quality<double>, ns::work_new, ns::work_free}
 const Variant VARIANTS[] = {EL_VARIANT(k_sse2, "sse2"),     EL_VARIANT(k_avx2, "avx2"), EL_VARIANT(k_znver2, "znver2"),
                             EL_VARIANT(k_avx512, "avx512"), EL_VARIANT(k_skx, "skx"),   EL_VARIANT(k_znver4, "znver4")};
 
@@ -92,10 +96,30 @@ bool use_arch(const char* name) {
     return v != nullptr;
 }
 
+// A work area belongs to the build that made it; after a switch of build (use_arch) the next call makes a new one
+struct Work {
+    const Variant* v = nullptr;
+    void* p = nullptr;
+};
+Work* work_new() { return new Work; }
+void work_free(Work* w) {
+    if (!w) return;
+    if (w->p) w->v->wfree(w->p);
+    delete w;
+}
+
 template <class W>
-Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out) {
-    if constexpr (std::is_same_v<W, float>) return chosen()->lf(n, ptr, idx, w, p, out);
-    else return chosen()->ld(n, ptr, idx, w, p, out);
+Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out, Work* work) {
+    const Variant* v = chosen();
+    if (work && work->v != v) {
+        if (work->p) work->v->wfree(work->p);
+        work->p = nullptr;
+        work->p = v->wnew();
+        work->v = v;
+    }
+    void* wp = work ? work->p : nullptr;
+    if constexpr (std::is_same_v<W, float>) return v->lf(n, ptr, idx, w, p, out, wp);
+    else return v->ld(n, ptr, idx, w, p, out, wp);
 }
 template <class W>
 int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads) {
@@ -107,8 +131,8 @@ double quality(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* lab
     if constexpr (std::is_same_v<W, float>) return chosen()->qf(n, ptr, idx, w, labels, resolution);
     else return chosen()->qd(n, ptr, idx, w, labels, resolution);
 }
-template Stats leiden<float>(i32, const i64*, const i32*, const float*, const Params&, i32*);
-template Stats leiden<double>(i32, const i64*, const i32*, const double*, const Params&, i32*);
+template Stats leiden<float>(i32, const i64*, const i32*, const float*, const Params&, i32*, Work*);
+template Stats leiden<double>(i32, const i64*, const i32*, const double*, const Params&, i32*, Work*);
 template int check<float>(i32, const i64*, const i32*, const float*, int);
 template int check<double>(i32, const i64*, const i32*, const double*, int);
 template double quality<float>(i32, const i64*, const i32*, const float*, const i32*, double);
