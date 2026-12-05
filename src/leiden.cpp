@@ -38,7 +38,6 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
-#include <sys/mman.h>
 #endif
 
 #include "eca_leiden.hpp"
@@ -239,44 +238,11 @@ struct G {  // row u: edges ptr[u] .. end[u] (the input: end = ptr + 1; the aggr
 // A vector whose resize leaves new elements unset: the big edge arrays are first written by the threads that fill
 // them, in parallel, instead of being zeroed (and faulted in) by one thread
 template <class T>
-struct Big : std::allocator<T> {  // arrays of 1 MB and more on 2 MB pages (docs/experiments.md, section 25)
-    template <class U>
-    struct rebind {
-        using other = Big<U>;
-    };
-    Big() = default;
-    template <class U>
-    Big(const Big<U>&) {}
-#if defined(__linux__)
-    static constexpr size_t H = size_t(2) << 20;
-    T* allocate(size_t k) {
-        const size_t b = k * sizeof(T);
-        if (b < (size_t(1) << 20)) return std::allocator<T>::allocate(k);
-        const size_t r = (b + H - 1) & ~(H - 1);
-        void* p = std::aligned_alloc(H, r);
-        if (!p) throw std::bad_alloc();
-        madvise(p, r, MADV_HUGEPAGE);
-        return (T*)p;
-    }
-    void deallocate(T* p, size_t k) {
-        if (k * sizeof(T) < (size_t(1) << 20))
-            std::allocator<T>::deallocate(p, k);
-        else
-            std::free(p);
-    }
-#endif
-};
-template <class T>
-using Vec = std::vector<T, Big<T>>;
-template <class T>
-struct NoInit : Big<T> {
+struct NoInit : std::allocator<T> {
     template <class U>
     struct rebind {
         using other = NoInit<U>;
     };
-    NoInit() = default;
-    template <class U>
-    NoInit(const NoInit<U>&) {}
     template <class U>
     void construct(U* p) noexcept {
         ::new ((void*)p) U;
@@ -304,8 +270,7 @@ struct Scratch {
     struct Free {
         void operator()(void* p) const { std::free(p); }
     };
-    Vec<i32> slot;
-    std::vector<i32> mark, perm, cc;
+    std::vector<i32> slot, mark, perm, cc;
     Buf<i32> cand;
     std::unique_ptr<i64[], Free> cwb;
     i64* cw = nullptr;
@@ -1166,12 +1131,12 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
             std::vector<Scratch> sc(T);
 #pragma omp parallel for schedule(static, 1) num_threads(team(T)) if (T > 1)
             for (int t = 0; t < T; ++t) sc[t].init(n);  // each thread touches its own arrays first
-            Vec<i32> com(n), P(n), R(n), size(n), newid(n), map(n), init(n), tgt;
+            std::vector<i32> com(n), P(n), R(n), size(n), newid(n), map(n), init(n), tgt;
             std::vector<i32> col, order(n), mem(n), ren, comms;
-            Vec<i64> K(n), Kr(n), cext(n);
+            std::vector<i64> K(n), Kr(n), cext(n);
             std::vector<i64> cstart, cstart0, off, kf, kf_next;
             std::vector<i32> order0, col0;
-            Vec<char> aff(n);
+            std::vector<char> aff(n);
             std::vector<char> seen;
             std::vector<double> gv;
             if (det) {

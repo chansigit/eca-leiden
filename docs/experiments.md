@@ -678,3 +678,30 @@ misses with them. Dropped; the table stays.
 
 The other fuzzy-graph property that pays is order (section 28); the one that would pay more, dropping the 0.2 % of
 weights below 0.01 or storing weights in 16 or 32 bits, changes the objective and is not done.
+
+## 30. Sixteen CPUs: a slow row, and 2 MB pages taken out again (`speed4.sh` -> `speed4-54765845.log`; `diag16.sh` -> `diag16-54767035.log`)
+
+The speed table on a 16-CPU Xeon 5118 job (sh02-08n43) had one row out of line: lung_cross r 2 at 16 threads 0.531 s
+deterministic and 0.201 s fast, against 0.167 / 0.159 s at 4 threads and 0.127 s for the pre-phase-2 build. A second
+job on the same node (`diag16.py`: 7 calls each, all times; /proc/vmstat around each block) did not see it: 0.145-0.147
+s deterministic, 0.079-0.081 s fast, and no compaction stall or huge-page fallback anywhere. The node has 24 cores and
+the job 16: someone else's work on the other 8 is the likely cause. The same job compared, at 16 threads (best of 7,
+pinned):
+
+| graph, r, mode | no prefetch, 4 kB pages | 2 MB pages | prefetch | both | both + shuffled blocks |
+|---|---|---|---|---|---|
+| lung_cross 2 det | 0.144 | 0.148 | 0.142 | 0.145 | 0.145 |
+| lung_cross 2 fast | 0.078 | 0.080 | 0.076 | 0.079 | 0.079 |
+| lung_cross 0.5 fast | 0.057 | 0.062 | 0.058 | 0.061 | 0.061 |
+| pbmc_cross 2 fast | 0.110 | 0.114 | 0.109 | 0.113 | 0.113 |
+| pbmc_cross 0.5 fast | 0.074 | 0.079 | 0.076 | 0.079 | 0.083 |
+| pbmc_cross 0.5 det | 0.200 | 0.202 | 0.197 | 0.200 | 0.201 |
+
+2 MB pages cost up to 5 % here at 16 threads in the fast mode (on the dev node's Zen 4, one thread, they saved 4-5 %),
+and on a pool worker whose memory is fragmented a huge-page fault may stop for compaction (these nodes run THP defrag
+`always`). Taken out; prefetch stays.
+
+The deterministic mode hardly gains from 4 to 16 threads (lung_cross r 2, levels at 16 threads): the colouring of every
+aggregate graph runs on one thread (0.020 of 0.146 s) and the first aggregate level's 20 sweeps over 22 colours, two
+barriers per colour, take 0.026-0.034 s at 4 and at 16 threads alike (about 30 microseconds per barrier across the
+two sockets). The fast mode has neither.
