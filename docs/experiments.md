@@ -1,7 +1,7 @@
 # Experiments
 
-Every experiment, kept or dropped, with its numbers and the reason. Run directory
-`$GROUP_SCRATCH/chensj16/eca/runs/eca-leiden-20261204/` (scripts and raw output). Timings on a dev-partition node
+Every experiment, kept or dropped, with its numbers and the reason. The scripts and raw output named below are in
+the authors' run directory, not in this repository. Timings on a dev-partition node
 (`srun -p dev -c 4`, a shared node: four CPUs of it) unless said; "core" = the C++ call alone (Stats.seconds).
 
 ## Before eca-leiden (2026-12-04, eca-rsi docs/history/PERF_20261204.md)

@@ -5,11 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "eca-leiden"
 version = "0.1.0"
-description = "Leiden clustering, multithreaded C++, the same result for a seed whatever the number of threads"
+description = "Leiden clustering (modularity with a resolution parameter) in multithreaded C++, with a deterministic mode: the same labels for a seed on any number of threads and any CPU"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "BSD-3-Clause"
 dependencies = ["numpy>=1.21", "scipy>=1.7"]
+
+[project.urls]
+Homepage = "https://github.com/chansigit/eca-leiden"
+Experiments = "https://github.com/chansigit/eca-leiden/blob/main/docs/experiments.md"
 
 [project.optional-dependencies]
 test = ["pytest"]

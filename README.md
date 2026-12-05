@@ -8,6 +8,15 @@ on which thread runs first, or on the CPU.
 It was written for ECA-RSI, which clusters the same kNN graph many times (QC, annotation, integration, doublet
 searches over many resolutions).
 
+## Install
+
+```bash
+pip install eca-leiden -f https://github.com/chansigit/eca-leiden/releases/expanded_assets/v0.1.0
+```
+
+The release has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9
+to 3.13. Elsewhere build from source (below).
+
 ## Use
 
 ```python
@@ -149,8 +158,12 @@ meet at a barrier per colour (docs/experiments.md, sections 14-19 and 30). Sever
 
 ```bash
 pip install .        # C++17 compiler with OpenMP, Cython >= 3
-pytest tests
+pytest tests         # the igraph comparisons need python-igraph; they are skipped without it
 ```
+
+The release wheels come from `tools/build-wheels.sh` (apptainer): `general` builds them in the manylinux_2_28
+image for CPython 3.9 to 3.13; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's compute
+image, its version marked with the commit (`0.1.0+g<commit>`).
 
 The C++ core is compiled six times, for x86-64 (any 64-bit x86 CPU), x86-64-v3 (AVX2), AMD Zen 2, x86-64-v4
 (AVX-512), Intel Skylake-SP and AMD Zen 4, each with `-O3 -ffp-contract=off` and without `-ffast-math`; the newest
