@@ -1,5 +1,6 @@
 // eca-leiden: the Leiden algorithm (Traag, Waltman & van Eck 2019) for modularity with a resolution parameter
-// (Reichardt-Bornholdt), multithreaded, whose result depends on the seed and not on the number of threads.
+// (Reichardt-Bornholdt), multithreaded; in the deterministic mode the result depends on the seed only, not on the
+// number of threads or on the CPU.
 #pragma once
 #include <cstdint>
 
@@ -20,6 +21,8 @@ struct Params {
     int max_sweeps = 6;         // local-moving sweeps on the input graph (20 on the aggregate graphs)
     i32 serial_below = 2048;    // graphs with fewer vertices than this are moved one vertex at a time
     bool pin = true;            // pin one thread per CPU when threads == the caller's CPU count
+    bool deterministic = false; // true: the same labels for a seed whatever the threads; false: faster (one thread:
+                                // the same labels for a seed too)
 };
 
 struct Stats {
@@ -31,13 +34,19 @@ struct Stats {
 template <class W>
 Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p, i32* out);
 
-// Input check, on threads: 0 fine, 4 an index out of [0, n), 3 a weight not finite, 2 a negative weight, 1 not
-// symmetric (an edge whose mirror is missing or has another weight). Rows sorted, no duplicates.
+// Input check, on threads: 0 fine, 5 a row not strictly increasing (unsorted or duplicates), 4 an index out of
+// [0, n), 3 a weight not finite, 2 a negative weight, 1 not symmetric (an edge whose mirror is missing or has another
+// weight).
 template <class W>
 int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads);
 
 // (1 / 2m) sum_ij (A_ij - resolution k_i k_j / 2m) [c_i == c_j]; labels in [0, n).
 template <class W>
 double quality(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* labels, double resolution);
+
+// The build in use (dispatch.cpp: one per CPU family), and a switch to another one (tests, benchmarks; false when
+// unknown or not runnable on this CPU). ECA_LEIDEN_ARCH=<name> picks one at load time.
+const char* arch();
+bool use_arch(const char* name);
 
 }  // namespace el

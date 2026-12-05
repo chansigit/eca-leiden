@@ -3,11 +3,19 @@
 // stop when every community is one vertex; `iterations` full runs, each starting from the last one's partition),
 // on GVE-Leiden's data layout (CSR, per-thread scan arrays, only affected vertices revisited).
 //
-// The result depends on the seed only, not on the number of threads or on which thread is faster:
+// Compiled once per CPU family (setup.py defines EL_NS and -march); dispatch.cpp picks one at run time. Every weight
+// is a 64-bit integer (fixed point: the input's weights times a power of two that keeps 2m below 2^61, the
+// fraction cut off), so sums do not depend on the order of the additions, and every build gives the same bytes.
+//
+// Two modes. Fast (Params::deterministic false): local moving runs on all threads at once, each vertex moving as soon
+// as it has decided (community totals added atomically), and refinement runs over all vertices at once (a vertex
+// leaves its singleton part only if nobody joined it, and joins a part only if that part's vertex has not left);
+// one thread gives the same labels for a seed, several may not. Deterministic: the result depends on the seed only,
+// not on the number of threads, on which thread is faster, or on the CPU:
 //   1. local moving goes colour by colour (adjacent vertices never share a colour, so a colour's vertices can move
-//      together); the colouring's priorities come from the seed;
+//      together); the colour classes' order comes from the seed;
 //   2. every vertex of a colour first decides on the state before the colour, then all of them move;
-//   3. community totals are 64-bit integers (fixed point), whose sums do not depend on the order of the additions;
+//   3. integer weights (above): the totals do not depend on which thread adds first;
 //   4. random numbers are computed from (seed, iteration, level, vertex or community), not drawn in turn; the
 //      refinement of one community runs on one thread with its own sequence;
 //   5. no libm call decides anything: exp is ours (exp_neg), and no FMA contraction (-ffp-contract=off).
@@ -17,10 +25,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 
 #include <omp.h>
+#if defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -28,7 +42,12 @@
 
 #include "eca_leiden.hpp"
 
+#ifndef EL_NS
+#define EL_NS k_sse2
+#endif
+
 namespace el {
+namespace EL_NS {
 
 namespace {
 
@@ -80,6 +99,16 @@ public:
     Pin& operator=(const Pin&) = delete;
 };
 
+// relaxed atomic access: the fast mode's shared arrays (on x86 a plain load or store)
+template <class T>
+inline T ld(const T& x) {
+    return __atomic_load_n(&x, __ATOMIC_RELAXED);
+}
+template <class T>
+inline void st(T& x, T v) {
+    __atomic_store_n(&x, v, __ATOMIC_RELAXED);
+}
+
 // ---- random numbers by name ----------------------------------------------------------------------------------------
 inline u64 mix(u64 x) {  // splitmix64's finaliser (a bijection)
     x += 0x9e3779b97f4a7c15ULL;
@@ -96,7 +125,7 @@ enum : u64 { COLOUR = 1, REFINE = 2 };
 constexpr int UPPER_SWEEPS = 20;
 constexpr i64 SMALL_SWEEP = 1024;  // fewer vertices to revisit than this: the sweep runs on one thread
 
-struct Seq {  // splitmix64 sequence: one per community being refined
+struct Seq {  // splitmix64 sequence: one per community being refined (per vertex in the fast mode)
     u64 s;
     u64 next() { return mix(s += 0x9e3779b97f4a7c15ULL); }
     double unit() { return (double)(next() >> 11) * 0x1.0p-53; }
@@ -116,6 +145,46 @@ double exp_neg(double x) {
     return std::ldexp(r, (int)k);
 }
 
+// y[i] = exp_neg(y[i]), i < m, 4 or 8 at a time: the same operations in the same order on each lane (no FMA),
+// and ldexp as an addition to the exponent field (exact: the results here are normal numbers), so every lane gets
+// exp_neg's bits. The Horner chain is 26 dependent operations: one at a time it waits on itself.
+inline void exp_neg_batch(double* y, i32 m) {
+    [[maybe_unused]] constexpr double C[14] = {1.0 / 6227020800.0, 1.0 / 479001600.0, 1.0 / 39916800.0, 1.0 / 3628800.0,
+                              1.0 / 362880.0,     1.0 / 40320.0,     1.0 / 5040.0,      1.0 / 720.0,
+                              1.0 / 120.0,        1.0 / 24.0,        1.0 / 6.0,         1.0 / 2.0,
+                              1.0 / 1.0,          1.0 / 1.0};
+    i32 i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    for (; i < m; i += 8) {
+        const __mmask8 in = m - i >= 8 ? (__mmask8)0xff : (__mmask8)((1u << (m - i)) - 1);
+        const __m512d x = _mm512_maskz_loadu_pd(in, y + i);
+        const __m512d t = _mm512_mul_pd(x, _mm512_set1_pd(1.4426950408889634));
+        const __m512d k = _mm512_roundscale_pd(t, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+        const __m512d z = _mm512_mul_pd(_mm512_sub_pd(t, k), _mm512_set1_pd(0.6931471805599453));
+        __m512d r = _mm512_set1_pd(C[0]);
+        for (int j = 1; j < 14; ++j) r = _mm512_add_pd(_mm512_mul_pd(r, z), _mm512_set1_pd(C[j]));
+        const __m512i e = _mm512_slli_epi64(_mm512_cvtpd_epi64(k), 52);
+        r = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(r), e));
+        const __mmask8 keep = _mm512_cmp_pd_mask(x, _mm512_set1_pd(-700.0), _CMP_NLT_UQ);  // not x < -700
+        _mm512_mask_storeu_pd(y + i, in, _mm512_maskz_mov_pd(keep, r));
+    }
+#elif defined(__AVX2__)
+    for (; i + 4 <= m; i += 4) {
+        const __m256d x = _mm256_loadu_pd(y + i);
+        const __m256d t = _mm256_mul_pd(x, _mm256_set1_pd(1.4426950408889634));
+        const __m256d k = _mm256_floor_pd(t);
+        const __m256d z = _mm256_mul_pd(_mm256_sub_pd(t, k), _mm256_set1_pd(0.6931471805599453));
+        __m256d r = _mm256_set1_pd(C[0]);
+        for (int j = 1; j < 14; ++j) r = _mm256_add_pd(_mm256_mul_pd(r, z), _mm256_set1_pd(C[j]));
+        const __m256i e = _mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(k)), 52);
+        r = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(r), e));
+        const __m256d keep = _mm256_cmp_pd(x, _mm256_set1_pd(-700.0), _CMP_NLT_UQ);
+        _mm256_storeu_pd(y + i, _mm256_and_pd(keep, r));
+    }
+#endif
+    for (; i < m; ++i) y[i] = exp_neg(y[i]);
+}
+
 double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -129,12 +198,23 @@ int verbosity() {
 bool verbose() { return verbosity() > 0; }
 
 // ---- graphs --------------------------------------------------------------------------------------------------------
+// wt(e): edge e's weight in fixed point. The input's float or double weights are scaled on the fly (a power of two:
+// exact; the cast cuts the fraction off the same way on every CPU); the aggregate graphs store integers.
 template <class W>
-struct G {
+struct G {  // row u: edges ptr[u] .. end[u] (the input: end = ptr + 1; the aggregate graphs leave gaps)
     i32 n;
     const i64* ptr;
+    const i64* end;
     const i32* idx;
     const W* w;
+    double scale;  // 2^shift
+    int shift;
+    i64 wt(i64 e) const {
+        if constexpr (std::is_same_v<W, i64>)
+            return w[e];
+        else
+            return (i64)((double)w[e] * scale);
+    }
 };
 
 // A vector whose resize leaves new elements unset: the big edge arrays are first written by the threads that fill
@@ -159,37 +239,213 @@ using Buf = std::vector<T, NoInit<T>>;
 
 struct Level {  // an aggregate graph; the diagonal holds each part's internal weight, both directions
     i32 n = 0;
-    std::vector<i64> ptr;
+    std::vector<i64> ptr, end;
     Buf<i32> idx;
-    Buf<double> w;
-    G<double> view() const { return {n, ptr.data(), idx.data(), w.data()}; }
+    Buf<i64> w;
+    G<i64> view() const { return {n, ptr.data(), end.data(), idx.data(), w.data(), 1.0, 0}; }
 };
 
-// Per-thread scan of the communities around a vertex: slot[c] is c's place in cand/cw, -1 when not met.
+// Per-thread scan of the communities around a vertex: slot[c] is c's place in cand/cw, -1 when not met; k of them.
+// cand and cw hold n entries (a row has at most n distinct labels) but only the first few are ever touched; cw is 0
+// past k (calloc, then clear() zeroes what was used), so a new label just adds to its zero.
 struct Scratch {
-    std::vector<i32> slot, cand, mark, perm, cc;
-    std::vector<double> cw, cg, cum;
+    struct Free {
+        void operator()(void* p) const { std::free(p); }
+    };
+    std::vector<i32> slot, mark, perm, cc;
+    Buf<i32> cand;
+    std::unique_ptr<i64[], Free> cwb;
+    i64* cw = nullptr;
+    i32 k = 0;
+    std::vector<double> cg, cum;
     void init(i32 n) {
         slot.assign(n, -1);
         mark.assign((size_t)n + 1, -1);
+        cand.resize((size_t)n + 1);
+        cwb.reset((i64*)std::calloc((size_t)n + 1, sizeof(i64)));
+        cw = cwb.get();
     }
-    void add(i32 c, double x) {
-        i32& s = slot[c];
-        if (s < 0) {
-            s = (i32)cand.size();
-            cand.push_back(c);
-            cw.push_back(x);
-        } else
-            cw[s] += x;
+    struct Acc {  // a scan's working copy: local, so the compiler keeps it in registers
+        i32* __restrict slot;
+        i32* __restrict cand;
+        i64* __restrict cw;
+        i32 k;
+        void add(i32 c, i64 x) {  // no branch: a new label takes place k (whose weight is 0), an old one its own
+            const i32 s = slot[c];
+            const bool fresh = s < 0;
+            const i32 j = fresh ? k : s;
+            cw[j] += x;
+            cand[k] = c;  // past the used part when not fresh: overwritten later
+            slot[c] = j;
+            k += fresh;
+        }
+    };
+    Acc acc() { return {slot.data(), cand.data(), cw, 0}; }
+    void put(const Acc& a) { k = a.k; }
+    void add(i32 c, i64 x) {
+        Acc a{slot.data(), cand.data(), cw, k};
+        a.add(c, x);
+        k = a.k;
     }
     void clear() {
-        for (i32 c : cand) slot[c] = -1;
-        cand.clear();
-        cw.clear();
+        for (i32 i = 0; i < k; ++i) {
+            slot[cand[i]] = -1;
+            cw[i] = 0;
+        }
+        k = 0;
     }
 };
 
-// ---- colouring ----------------------------------------------------------------------------------------------------
+// ---- edge scans ----------------------------------------------------------------------------------------------------
+// The scans run over every edge many times, and what costs there is not arithmetic but branches the CPU cannot predict
+// (is this neighbour's community new? its own? in the community being refined?): 6.5 % of all branches mispredicted,
+// about one miss per two edges (perf stat, docs/experiments.md). So the loops below have no branch inside:
+// Scratch::Acc::add selects with conditional moves, and an edge to leave out is added with weight 0 under a label the
+// caller skips anyway.
+//   scan:    a.add(map[v], weight) for every edge, the edge to `skip` (u: the aggregate graphs' diagonal) weight 0
+//   pick:    edges with map[v] == own, v != skip: a.add(map2[v], weight); the others a.add(skip, 0)
+//   own_sum: the weight of the edges with map[v] == own, v != skip; AVX-512 / AVX2 builds 16 / 8 edges at a time
+//            (gather the labels, compare, masked integer adds: the same sum)
+template <bool Racy, class W>
+inline void scan(const G<W>& g, i64 e, i64 e1, const i32* map, i32 skip, Scratch::Acc& a) {
+    for (; e < e1; ++e) {
+        const i32 v = g.idx[e];
+        const i64 x = g.wt(e);
+        a.add(Racy ? ld(map[v]) : map[v], v != skip ? x : 0);
+    }
+}
+template <bool Racy, class W>
+inline void pick(const G<W>& g, i64 e, i64 e1, const i32* map, i32 own, i32 skip, const i32* map2, Scratch::Acc& a) {
+    for (; e < e1; ++e) {
+        const i32 v = g.idx[e];
+        const bool in = (v != skip) & (map[v] == own);
+        const i32 r = Racy ? ld(map2[v]) : map2[v];
+        const i64 x = g.wt(e);
+        a.add(in ? r : skip, in ? x : 0);
+    }
+}
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+#define EL_V 16
+template <class W>
+inline __mmask16 lanes(const G<W>& g, i64 e, i64 e1, const i32* map, __m512i& vi, __m512i& vm, __m512i& w0,
+                       __m512i& w1) {
+    const i64 r = e1 - e;
+    const __mmask16 in = r >= 16 ? (__mmask16)0xffff : (__mmask16)((1u << r) - 1);
+    vi = _mm512_maskz_loadu_epi32(in, g.idx + e);
+    vm = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), in, vi, map, 4);
+    if constexpr (std::is_same_v<W, i64>) {
+        w0 = _mm512_maskz_loadu_epi64((__mmask8)in, g.w + e);
+        w1 = _mm512_maskz_loadu_epi64((__mmask8)(in >> 8), g.w + e + 8);
+    } else if constexpr (std::is_same_v<W, float>) {
+        const __m512 f = _mm512_maskz_loadu_ps(in, g.w + e);
+        const __m512d sc = _mm512_set1_pd(g.scale);
+        w0 = _mm512_cvttpd_epi64(_mm512_mul_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(f)), sc));
+        w1 = _mm512_cvttpd_epi64(
+            _mm512_mul_pd(_mm512_cvtps_pd(_mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(f), 1))), sc));
+    } else {
+        const __m512d sc = _mm512_set1_pd(g.scale);
+        w0 = _mm512_cvttpd_epi64(_mm512_mul_pd(_mm512_maskz_loadu_pd((__mmask8)in, g.w + e), sc));
+        w1 = _mm512_cvttpd_epi64(_mm512_mul_pd(_mm512_maskz_loadu_pd((__mmask8)(in >> 8), g.w + e + 8), sc));
+    }
+    return in;
+}
+template <class W>
+inline i64 own_sum(const G<W>& g, i64 e, i64 e1, const i32* map, i32 own, i32 skip) {
+    __m512i s0 = _mm512_setzero_si512(), s1 = _mm512_setzero_si512();
+    const __m512i vo = _mm512_set1_epi32(own), vs = _mm512_set1_epi32(skip);
+    for (; e < e1; e += 16) {
+        __m512i vi, vm, w0, w1;
+        const __mmask16 in = lanes(g, e, e1, map, vi, vm, w0, w1);
+        const __mmask16 sum = _mm512_mask_cmpeq_epi32_mask(in, vm, vo) & ~_mm512_cmpeq_epi32_mask(vi, vs);
+        s0 = _mm512_mask_add_epi64(s0, (__mmask8)sum, s0, w0);
+        s1 = _mm512_mask_add_epi64(s1, (__mmask8)(sum >> 8), s1, w1);
+    }
+    return _mm512_reduce_add_epi64(_mm512_add_epi64(s0, s1));
+}
+#elif defined(__AVX2__)
+#define EL_V 8
+// float weights to fixed point with integer instructions (AVX2 has no double -> int64 conversion): the float is
+// m 2^(E-150) (E the biased exponent, m with its leading bit; subnormals E 1), so w 2^shift is m shifted by
+// E - 150 + shift, the fraction cut off: what (int64)((double)w * 2^shift) gives.
+inline __m256i fixed4(__m128i bits, __m256i sh) {
+    const __m256i b = _mm256_cvtepu32_epi64(bits);
+    const __m256i E = _mm256_and_si256(_mm256_srli_epi64(b, 23), _mm256_set1_epi64x(0xff));
+    const __m256i nz = _mm256_cmpgt_epi64(E, _mm256_setzero_si256());
+    const __m256i m = _mm256_or_si256(_mm256_and_si256(b, _mm256_set1_epi64x(0x7fffff)),
+                                      _mm256_and_si256(nz, _mm256_set1_epi64x(0x800000)));
+    const __m256i s = _mm256_add_epi64(_mm256_blendv_epi8(_mm256_set1_epi64x(1), E, nz), sh);
+    const __m256i left = _mm256_sllv_epi64(m, s);
+    const __m256i right = _mm256_srlv_epi64(m, _mm256_sub_epi64(_mm256_setzero_si256(), s));
+    return _mm256_blendv_epi8(left, right, _mm256_cmpgt_epi64(_mm256_setzero_si256(), s));
+}
+template <class W>
+inline unsigned lanes(const G<W>& g, i64 e, i64 e1, const i32* map, __m256i& vi, __m256i& vm, __m256i& w0,
+                      __m256i& w1) {
+    const i64 r = e1 - e;
+    const int k = r >= 8 ? 8 : (int)r;
+    const __m256i in = _mm256_cmpgt_epi32(_mm256_set1_epi32(k), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    vi = _mm256_maskload_epi32(g.idx + e, in);
+    vm = _mm256_mask_i32gather_epi32(_mm256_setzero_si256(), map, vi, in, 4);
+    if constexpr (std::is_same_v<W, i64>) {
+        w0 = _mm256_maskload_epi64((const long long*)(g.w + e), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(in)));
+        w1 = _mm256_maskload_epi64((const long long*)(g.w + e + 4),
+                                   _mm256_cvtepi32_epi64(_mm256_extracti128_si256(in, 1)));
+    } else {
+        const __m256i f = _mm256_castps_si256(_mm256_maskload_ps(g.w + e, in));
+        const __m256i sh = _mm256_set1_epi64x((long long)g.shift - 150);
+        w0 = fixed4(_mm256_castsi256_si128(f), sh);
+        w1 = fixed4(_mm256_extracti128_si256(f, 1), sh);
+    }
+    return (1u << k) - 1;
+}
+inline unsigned bits8(__m256i x) { return (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(x)); }
+inline __m256i expand4(unsigned b) {  // lanes of 4 bits as 4 x 64-bit masks
+    const __m256i v = _mm256_set1_epi64x(b);
+    const __m256i bit = _mm256_setr_epi64x(1, 2, 4, 8);
+    return _mm256_cmpeq_epi64(_mm256_and_si256(v, bit), bit);
+}
+template <class W>
+inline i64 own_sum(const G<W>& g, i64 e, i64 e1, const i32* map, i32 own, i32 skip) {
+    if constexpr (std::is_same_v<W, double>) {
+        i64 sum = 0;
+        for (; e < e1; ++e) {
+            const i32 v = g.idx[e];
+            const bool in = (v != skip) & (map[v] == own);
+            const i64 x = g.wt(e);
+            sum += in ? x : 0;
+        }
+        return sum;
+    } else {
+        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+        const __m256i vo = _mm256_set1_epi32(own), vs = _mm256_set1_epi32(skip);
+        for (; e < e1; e += 8) {
+            __m256i vi, vm, w0, w1;
+            const unsigned in = lanes(g, e, e1, map, vi, vm, w0, w1);
+            const unsigned sum = bits8(_mm256_cmpeq_epi32(vm, vo)) & in & ~bits8(_mm256_cmpeq_epi32(vi, vs));
+            s0 = _mm256_add_epi64(s0, _mm256_and_si256(expand4(sum & 15), w0));
+            s1 = _mm256_add_epi64(s1, _mm256_and_si256(expand4(sum >> 4), w1));
+        }
+        alignas(32) i64 t[4];
+        _mm256_store_si256((__m256i*)t, _mm256_add_epi64(s0, s1));
+        return t[0] + t[1] + t[2] + t[3];
+    }
+}
+#else
+#define EL_V 1
+template <class W>
+inline i64 own_sum(const G<W>& g, i64 e, i64 e1, const i32* map, i32 own, i32 skip) {
+    i64 sum = 0;
+    for (; e < e1; ++e) {
+        const i32 v = g.idx[e];
+        const bool in = (v != skip) & (map[v] == own);
+        const i64 x = g.wt(e);
+        sum += in ? x : 0;
+    }
+    return sum;
+}
+#endif
+
+// ---- colouring (deterministic mode) --------------------------------------------------------------------------------
 // Greedy in vertex order: each takes the smallest colour none of its neighbours has; then the classes are put in an
 // order from the seed (the order the local moving visits them). One pass over the edges in memory order, on one
 // thread: Jones-Plassmann's parallel rounds took 80 to 270 rounds and 40 % of a run, the same colouring on several
@@ -197,14 +453,14 @@ struct Scratch {
 // twice as long for the same quality (docs/experiments.md, sections 1, 13 and 17). order = vertices by class, then
 // by id.
 template <class W>
-i32 colour(const G<W>& g, u64 key, std::vector<i32>& col, std::vector<i32>& order, std::vector<i64>& cstart,
+i32 colour(const G<W> g, u64 key, std::vector<i32>& col, std::vector<i32>& order, std::vector<i64>& cstart,
            Scratch& s) {
     const i32 n = g.n;
     std::fill(col.begin(), col.begin() + n, -1);
     std::fill(s.mark.begin(), s.mark.begin() + n + 1, -1);  // mark[c] == u: a neighbour of u has colour c
     i32 ncol = 0;
     for (i32 u = 0; u < n; ++u) {
-        for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
+        for (i64 e = g.ptr[u]; e < g.end[u]; ++e) {
             const i32 v = g.idx[e];
             if (col[v] >= 0) s.mark[col[v]] = u;
         }
@@ -228,50 +484,48 @@ i32 colour(const G<W>& g, u64 key, std::vector<i32>& col, std::vector<i32>& orde
 }
 
 // ---- local moving --------------------------------------------------------------------------------------------------
-// Best community for u: gain = w(u,c) - w(u,d-u) - gam k_u (K_c - K_d + k_u), edge-weight units (gam = resolution/2m);
-// the first one met wins a tie; d itself (gain 0) unless some gain is > 0.
-template <class W>
-inline i32 best(const G<W>& g, i32 u, const i32* com, const i64* K, const i64* kf, double inv_s, double gam,
-                Scratch& s, double& gain) {
-    for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
-        const i32 v = g.idx[e];
-        if (v != u) s.add(com[v], (double)g.w[e]);
-    }
-    const i32 d = com[u];
+// Best community for u: gain = w(u,c) - w(u,d-u) - gf k_u (K_c - K_d + k_u), fixed-point units (gf = resolution/2m);
+// the first one met wins a tie; d itself (gain 0) unless some gain is > 0. Racy: other threads move at the same time
+// (fast mode), so their labels and totals are read atomically.
+template <bool Racy, class W>
+inline i32 best(const G<W> g, i32 u, const i32* com, const i64* K, const i64* kf, double gf, Scratch& s,
+                double& gain) {
+    const i32 d = com[u];  // written by u's own moves only
+    Scratch::Acc a = s.acc();
+    scan<Racy>(g, g.ptr[u], g.end[u], com, u, a);
+    s.put(a);
     const i32 sd = s.slot[d];
-    const double wd = sd >= 0 ? s.cw[sd] : 0.0;
-    const double ku = (double)kf[u] * inv_s;
-    const i64 Kd = K[d] - kf[u];
+    const i64 wd = sd >= 0 ? s.cw[sd] : 0;
+    const double gk = gf * (double)kf[u];
+    const i64 Kd = (Racy ? ld(K[d]) : K[d]) - kf[u];
     i32 b = d;
     double bg = 0;
-    for (size_t i = 0; i < s.cand.size(); ++i) {
+    for (i32 i = 0; i < s.k; ++i) {  // d itself gains -gk k_u <= 0: never more than bg
         const i32 c = s.cand[i];
-        if (c == d) continue;
-        const double x = s.cw[i] - wd - gam * ku * ((double)(K[c] - Kd) * inv_s);
-        if (x > bg) {
-            bg = x;
-            b = c;
-        }
+        const i64 Kc = c == d ? Kd + kf[u] : Racy ? ld(K[c]) : K[c];
+        const double x = (double)(s.cw[i] - wd) - gk * (double)(Kc - Kd);
+        const bool more = x > bg;
+        bg = more ? x : bg;
+        b = more ? c : b;
     }
     s.clear();
     gain = bg;
     return b;
 }
 
-// Sweeps until a sweep gains no more than tol (edge-weight units) or L sweeps. Serial (graphs below
+// Deterministic mode. Sweeps until a sweep gains no more than tol (fixed point) or L sweeps. Serial (graphs below
 // Params::serial_below): one vertex at a time in `order`. Otherwise colour by colour, decide then move.
 template <class W>
-int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double tol, int L, bool serial, const i32* col, i32* com,
+int move_nodes(const G<W> g, const i64* kf, double gf, double tol, int L, bool serial, const i32* col, i32* com,
                i64* K, char* aff, i32* tgt, double* gv, const std::vector<i32>& order, const std::vector<i64>& cstart,
-               int T, std::vector<Scratch>& sc) {
+               int T, std::vector<Scratch>& sc, double inv_s) {
     const i32 n = g.n;
-    const double inv_s = 1.0 / scale;
     int sweeps = 0;
     auto mark_neighbours = [&](i32 u, i32 c) {
-        for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
+        for (i64 e = g.ptr[u]; e < g.end[u]; ++e) {
             const i32 v = g.idx[e];
-            if (v != u && com[v] != c && !__atomic_load_n(&aff[v], __ATOMIC_RELAXED))  // read first: fewer shared writes
-                __atomic_store_n(&aff[v], (char)1, __ATOMIC_RELAXED);
+            if (v != u && com[v] != c && !ld(aff[v]))  // read first: fewer shared writes
+                st(aff[v], (char)1);
         }
     };
     if (serial) {
@@ -279,24 +533,26 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
         while (sweeps < L) {
             ++sweeps;
             i64 moved = 0;
-            double sum = 0;
+            i64 sum = 0;
             for (i32 i = 0; i < n; ++i) {
                 const i32 u = order[i];
                 if (!aff[u]) continue;
                 aff[u] = 0;
                 double x;
-                const i32 c = best(g, u, com, K, kf, inv_s, gam, s, x);
+                const i32 c = best<false>(g, u, com, K, kf, gf, s, x);
                 const i32 d = com[u];
                 if (c == d) continue;
                 K[d] -= kf[u];
                 K[c] += kf[u];
                 com[u] = c;
                 ++moved;
-                sum += x;
+                sum += std::llround(x);
                 mark_neighbours(u, c);
             }
-            if (verbosity() > 1) std::fprintf(stderr, "  sweep %d: %lld moved, gain %.4g (tol %.4g)\n", sweeps, (long long)moved, sum, tol);
-            if (moved == 0 || sum <= tol) break;
+            if (verbosity() > 1)
+                std::fprintf(stderr, "  sweep %d: %lld moved, gain %.4g (tol %.4g)\n", sweeps, (long long)moved,
+                             (double)sum * inv_s, tol * inv_s);
+            if (moved == 0 || (double)sum <= tol) break;
         }
         return sweeps;
     }
@@ -313,7 +569,7 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
         if (!aff[u]) return;
         aff[u] = 0;
         double x;
-        const i32 b = best(g, u, com, K, kf, inv_s, gam, s, x);
+        const i32 b = best<false>(g, u, com, K, kf, gf, s, x);
         if (b != com[u]) {
             tgt[u] = b;
             gv[u] = x;
@@ -329,11 +585,10 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
         __atomic_fetch_add(&K[b], kf[u], __ATOMIC_RELAXED);
         com[u] = b;
         ++mv;
-        sm += (i64)std::llround(gv[u] * scale);
-        for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) {
+        sm += std::llround(gv[u]);
+        for (i64 e = g.ptr[u]; e < g.end[u]; ++e) {
             const i32 v = g.idx[e];
-            if (v != u && com[v] != b && !__atomic_load_n(&aff[v], __ATOMIC_RELAXED) &&
-                __atomic_exchange_n(&aff[v], (char)1, __ATOMIC_RELAXED) == 0)
+            if (v != u && com[v] != b && !ld(aff[v]) && __atomic_exchange_n(&aff[v], (char)1, __ATOMIC_RELAXED) == 0)
                 ++cnt[col[v]];
         }
     };
@@ -374,11 +629,62 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
 #pragma omp single
             {
                 ++sweeps;
-                stop = moved == 0 || (double)sum * inv_s <= tol;
+                stop = moved == 0 || (double)sum <= tol;
                 if (verbosity() > 1) {
                     const double t = now();
                     std::fprintf(stderr, "  sweep %d: %lld to revisit, %lld moved, gain %.4g (tol %.4g), %.4fs\n", sweeps,
-                                 (long long)total, (long long)moved, (double)sum * inv_s, tol, t - tsw);
+                                 (long long)total, (long long)moved, (double)sum * inv_s, tol * inv_s, t - tsw);
+                    tsw = t;
+                }
+                moved = 0;
+                sum = 0;
+            }
+            if (stop) break;
+        }
+    }
+    return sweeps;
+}
+
+// Fast mode: every thread takes vertices in id order (chunks) and moves each as soon as it has decided, on the state
+// it reads at that moment; community totals change by atomic integer additions. One thread: a serial sweep in id order.
+template <class W>
+int move_async(const G<W> g, const i64* kf, double gf, double tol, int L, i32* com, i64* K, char* aff, int T,
+               std::vector<Scratch>& sc, double inv_s) {
+    const i32 n = g.n;
+    int sweeps = 0;
+    i64 moved = 0, sum = 0;
+    bool stop = false;
+    double tsw = verbosity() > 1 ? now() : 0;
+#pragma omp parallel num_threads(team(T)) if (T > 1)
+    {
+        Scratch& s = sc[omp_get_thread_num()];
+        for (int sw = 0; sw < L; ++sw) {
+#pragma omp for schedule(dynamic, 256) reduction(+ : moved, sum)
+            for (i32 u = 0; u < n; ++u) {
+                if (!ld(aff[u])) continue;
+                st(aff[u], (char)0);
+                double x;
+                const i32 b = best<true>(g, u, com, K, kf, gf, s, x);
+                const i32 d = com[u];
+                if (b == d) continue;
+                __atomic_fetch_sub(&K[d], kf[u], __ATOMIC_RELAXED);
+                __atomic_fetch_add(&K[b], kf[u], __ATOMIC_RELAXED);
+                st(com[u], b);
+                ++moved;
+                sum += std::llround(x);
+                for (i64 e = g.ptr[u]; e < g.end[u]; ++e) {
+                    const i32 v = g.idx[e];
+                    if (v != u && ld(com[v]) != b && !ld(aff[v])) st(aff[v], (char)1);
+                }
+            }
+#pragma omp single
+            {
+                ++sweeps;
+                stop = moved == 0 || (double)sum <= tol;
+                if (verbosity() > 1) {
+                    const double t = now();
+                    std::fprintf(stderr, "  sweep %d: %lld moved, gain %.4g (tol %.4g), %.4fs\n", sweeps, (long long)moved,
+                                 (double)sum * inv_s, tol * inv_s, t - tsw);
                     tsw = t;
                 }
                 moved = 0;
@@ -391,14 +697,29 @@ int move_nodes(const G<W>& g, const i64* kf, double scale, double gam, double to
 }
 
 // ---- refinement ----------------------------------------------------------------------------------------------------
-// Each community of P (labels P, totals K) splits into parts, all singletons at first. In a random order, a vertex
-// still alone and well connected to its community joins a well-connected part of it (or stays), with probability
-// ~ exp(gain / theta) over the choices with gain >= 0 (theta 0: the best one). Communities are independent: each is
-// refined by one thread with its own random sequence, so the result does not depend on the threads.
+// Each community of P (labels P, totals K) splits into parts, all singletons at first. A vertex still alone and well
+// connected to its community joins a well-connected part of it (or stays), with probability ~ exp(gain / theta) over
+// the choices with gain >= 0 (theta 0: the best one). gf, theta: fixed-point units.
+//
+// Every vertex a singleton part, with its weight to the rest of its community (cext)
 template <class W>
-void refine(const G<W>& g, const i64* kf, double inv_s, double gam, double theta, u64 key, const i32* P,
-            const i64* K, i32* R, double* Kr, i32* size, double* cext, std::vector<i64>& off, std::vector<i32>& mem,
-            std::vector<i32>& comms, int T, std::vector<Scratch>& sc) {
+void refine_init(const G<W> g, const i64* kf, const i32* P, i32* R, i64* Kr, i32* size, i64* cext, int T) {
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(team(T)) if (T > 1)
+    for (i32 u = 0; u < g.n; ++u) {
+        const i32 c = P[u];
+        R[u] = u;
+        Kr[u] = kf[u];
+        size[u] = 1;
+        cext[u] = own_sum(g, g.ptr[u], g.end[u], P, c, u);
+    }
+}
+
+// Deterministic mode: communities are independent; each is refined by one thread, in a random order of its vertices
+// with its own random sequence, so the result does not depend on the threads.
+template <class W>
+void refine(const G<W> g, const i64* kf, double gf, double theta, u64 key, const i32* P, const i64* K, i32* R,
+            i64* Kr, i32* size, i64* cext, std::vector<i64>& off, std::vector<i32>& mem, std::vector<i32>& comms, int T,
+            std::vector<Scratch>& sc) {
     const i32 n = g.n;
     off.assign((size_t)n + 1, 0);
     for (i32 u = 0; u < n; ++u) ++off[P[u] + 1];
@@ -413,29 +734,15 @@ void refine(const G<W>& g, const i64* kf, double inv_s, double gam, double theta
     }
     std::stable_sort(comms.begin(), comms.end(),
                      [&](i32 a, i32 b) { return off[a + 1] - off[a] > off[b + 1] - off[b]; });  // load balance only
+    refine_init(g, kf, P, R, Kr, size, cext, T);
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Scratch& s = sc[omp_get_thread_num()];
-        // every vertex a singleton part, with its weight to the rest of its community: over all vertices at once,
-        // so the largest community's task (one thread) holds only the merging below
-#pragma omp for schedule(dynamic, 1024)
-        for (i32 u = 0; u < n; ++u) {
-            const i32 c = P[u];
-            R[u] = u;
-            Kr[u] = (double)kf[u] * inv_s;
-            size[u] = 1;
-            double e = 0;
-            for (i64 j = g.ptr[u]; j < g.ptr[u + 1]; ++j) {
-                const i32 v = g.idx[j];
-                if (v != u && P[v] == c) e += (double)g.w[j];
-            }
-            cext[u] = e;
-        }
 #pragma omp for schedule(dynamic, 1)
         for (size_t q = 0; q < comms.size(); ++q) {
             const i32 c = comms[q];
             const i64 a = off[c], z = off[c + 1];
-            const double St = (double)K[c] * inv_s;
+            const i64 St = K[c];
             if (z - a == 1) continue;
             Seq rng{mix(key ^ (u64)c)};
             s.perm.assign(mem.begin() + a, mem.begin() + z);
@@ -443,23 +750,24 @@ void refine(const G<W>& g, const i64* kf, double inv_s, double gam, double theta
             for (const i32 u : s.perm) {
                 const i32 d = R[u];
                 if (size[d] != 1) continue;
-                const double ku = Kr[d];
-                if (cext[d] < gam * ku * (St - ku)) continue;  // u not well connected to its community
-                for (i64 j = g.ptr[u]; j < g.ptr[u + 1]; ++j) {
-                    const i32 v = g.idx[j];
-                    if (v != u && P[v] == c) s.add(R[v], (double)g.w[j]);
-                }
-                const double eu = cext[d];  // u's weight to the rest of its community
+                const i64 ku = Kr[d];
+                if ((double)cext[d] < gf * (double)ku * (double)(St - ku)) continue;  // u not well connected
+                Scratch::Acc a = s.acc();
+                pick<false>(g, g.ptr[u], g.end[u], P, c, u, R, a);  // edges out of c: under u (= d), skipped below
+                s.put(a);
+                const i64 eu = cext[d];  // u's weight to the rest of its community
                 Kr[d] = 0;
                 size[d] = 0;
                 s.cc.assign(1, d);  // staying alone: gain 0
                 s.cg.assign(1, 0.0);
                 double top = 0;
                 i32 pick = d;
-                for (size_t i = 0; i < s.cand.size(); ++i) {
+                const double gk = gf * (double)ku;
+                for (i32 i = 0; i < s.k; ++i) {
                     const i32 r = s.cand[i];
-                    if (r == d || cext[r] < gam * Kr[r] * (St - Kr[r])) continue;  // part not well connected
-                    const double x = s.cw[i] - gam * ku * Kr[r];
+                    if (r == d || (double)cext[r] < gf * (double)Kr[r] * (double)(St - Kr[r]))
+                        continue;  // part not well connected
+                    const double x = (double)s.cw[i] - gk * (double)Kr[r];
                     if (x < 0) continue;
                     s.cc.push_back(r);
                     s.cg.push_back(x);
@@ -470,8 +778,10 @@ void refine(const G<W>& g, const i64* kf, double inv_s, double gam, double theta
                 }
                 if (theta > 0 && s.cc.size() > 1) {
                     s.cum.resize(s.cc.size());
+                    for (size_t i = 0; i < s.cc.size(); ++i) s.cum[i] = (s.cg[i] - top) / theta;
+                    exp_neg_batch(s.cum.data(), (i32)s.cc.size());
                     double t = 0;
-                    for (size_t i = 0; i < s.cc.size(); ++i) s.cum[i] = t += exp_neg((s.cg[i] - top) / theta);
+                    for (size_t i = 0; i < s.cc.size(); ++i) s.cum[i] = t += s.cum[i];
                     const double x = rng.unit() * t;
                     size_t i = std::upper_bound(s.cum.begin(), s.cum.end(), x) - s.cum.begin();
                     pick = s.cc[std::min(i, s.cc.size() - 1)];
@@ -486,77 +796,235 @@ void refine(const G<W>& g, const i64* kf, double inv_s, double gam, double theta
     }
 }
 
+// Fast mode: all vertices at once, in id order (chunks), each with its own random sequence. u's part is u until u
+// moves (only u moves u). Leaving: size[u] 1 -> 0, which fails when somebody joined u meanwhile; joining: size[r]
+// s -> s + 1 for s > 0, which fails when r's own vertex left meanwhile (then u goes back). So a part never loses its
+// founder after it was joined, and every part stays connected. Totals of parts change by atomic integer additions.
+template <class W>
+void refine_async(const G<W> g, const i64* kf, double gf, double theta, u64 key, const i32* P, const i64* K,
+                  i32* R, i64* Kr, i32* size, i64* cext, int T, std::vector<Scratch>& sc) {
+    const i32 n = g.n;
+    refine_init(g, kf, P, R, Kr, size, cext, T);
+#pragma omp parallel num_threads(team(T)) if (T > 1)
+    {
+        Scratch& s = sc[omp_get_thread_num()];
+#pragma omp for schedule(dynamic, 256)
+        for (i32 u = 0; u < n; ++u) {
+            if (ld(size[u]) != 1) continue;
+            const i32 c = P[u];
+            const i64 St = K[c];
+            const i64 ku = kf[u];
+            const i64 eu = ld(cext[u]);
+            if ((double)eu < gf * (double)ku * (double)(St - ku)) continue;  // u not well connected
+            Scratch::Acc a = s.acc();
+            pick<true>(g, g.ptr[u], g.end[u], P, c, u, R, a);  // edges out of c: under u, skipped below
+            s.put(a);
+            s.cc.assign(1, u);  // staying alone: gain 0
+            s.cg.assign(1, 0.0);
+            double top = 0;
+            i32 pick = u;
+            const double gk = gf * (double)ku;
+            for (i32 i = 0; i < s.k; ++i) {
+                const i32 r = s.cand[i];
+                if (r == u) continue;
+                const i64 kr = ld(Kr[r]);
+                if ((double)ld(cext[r]) < gf * (double)kr * (double)(St - kr)) continue;  // part not well connected
+                const double x = (double)s.cw[i] - gk * (double)kr;
+                if (x < 0) continue;
+                s.cc.push_back(r);
+                s.cg.push_back(x);
+                if (x > top) {
+                    top = x;
+                    pick = r;
+                }
+            }
+            if (theta > 0 && s.cc.size() > 1) {
+                Seq rng{mix(key ^ (u64)u)};
+                s.cum.resize(s.cc.size());
+                for (size_t i = 0; i < s.cc.size(); ++i) s.cum[i] = (s.cg[i] - top) / theta;
+                exp_neg_batch(s.cum.data(), (i32)s.cc.size());
+                double t = 0;
+                for (size_t i = 0; i < s.cc.size(); ++i) s.cum[i] = t += s.cum[i];
+                const double x = rng.unit() * t;
+                size_t i = std::upper_bound(s.cum.begin(), s.cum.end(), x) - s.cum.begin();
+                pick = s.cc[std::min(i, s.cc.size() - 1)];
+            }
+            if (pick != u) {
+                i32 one = 1;
+                if (__atomic_compare_exchange_n(&size[u], &one, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    i32 sz = ld(size[pick]);
+                    bool in = false;
+                    while (sz > 0 && !(in = __atomic_compare_exchange_n(&size[pick], &sz, sz + 1, true,
+                                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))) {
+                    }
+                    if (in) {
+                        st(R[u], pick);
+                        __atomic_fetch_add(&Kr[pick], ku, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&cext[pick], eu - 2 * s.cw[s.slot[pick]], __ATOMIC_RELAXED);
+                    } else
+                        st(size[u], 1);  // pick's vertex left: stay (nobody could join u while its size was 0)
+                }
+            }
+            s.clear();
+        }
+    }
+}
+
+// ---- bookkeeping on the team -----------------------------------------------------------------------------------------
+// Exclusive prefix sums of x[0 .. m) in place; returns the total. Two passes over one static block per thread when
+// the team has several threads and m is large, else one pass.
+template <class X>
+i64 prefix(X* x, i64 m, int T) {
+    const int nt = team(T);
+    if (nt == 1 || m < 32768) {
+        i64 s = 0;
+        for (i64 i = 0; i < m; ++i) {
+            const i64 v = x[i];
+            x[i] = (X)s;
+            s += v;
+        }
+        return s;
+    }
+    std::vector<i64> part((size_t)nt + 1, 0);
+    int used = nt;
+#pragma omp parallel num_threads(nt)
+    {
+        const int t = omp_get_thread_num(), k = omp_get_num_threads();
+        const i64 a = m * t / k, b = m * (t + 1) / k;
+        i64 s = 0;
+        for (i64 i = a; i < b; ++i) s += x[i];
+        part[t + 1] = s;
+#pragma omp barrier
+#pragma omp single
+        {
+            for (int i = 0; i < k; ++i) part[i + 1] += part[i];
+            used = k;
+        }
+        s = part[t];
+        for (i64 i = a; i < b; ++i) {
+            const i64 v = x[i];
+            x[i] = (X)s;
+            s += v;
+        }
+    }
+    return part[used];
+}
+
+// Vertices grouped by label (lab[u] in [0, N)): group c is mem[off[c] .. off[c + 1]), in vertex order. On the team:
+// counts and places by atomic additions, then sorts each group (for labels with many small groups: the parts).
+void group(i32 n, const i32* lab, i32 N, std::vector<i64>& off, std::vector<i32>& mem, int T) {
+    off.resize((size_t)N + 1);
+    if (team(T) == 1 || n < 32768) {
+        std::fill(off.begin(), off.end(), 0);
+        for (i32 u = 0; u < n; ++u) ++off[lab[u] + 1];
+        for (i32 c = 0; c < N; ++c) off[c + 1] += off[c];
+        std::vector<i64> pos(off.begin(), off.end() - 1);
+        for (i32 u = 0; u < n; ++u) mem[pos[lab[u]]++] = u;
+        return;
+    }
+#pragma omp parallel num_threads(team(T))
+    {
+#pragma omp for schedule(static)
+        for (i32 c = 0; c <= N; ++c) off[c] = 0;
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u) __atomic_fetch_add(&off[lab[u]], (i64)1, __ATOMIC_RELAXED);
+    }
+    prefix(off.data(), (i64)N + 1, T);
+    std::vector<i64> pos(N);
+#pragma omp parallel num_threads(team(T))
+    {
+#pragma omp for schedule(static)
+        for (i32 c = 0; c < N; ++c) pos[c] = off[c];
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u) mem[__atomic_fetch_add(&pos[lab[u]], (i64)1, __ATOMIC_RELAXED)] = u;
+#pragma omp for schedule(dynamic, 256)
+        for (i32 c = 0; c < N; ++c)
+            if (off[c + 1] - off[c] > 1) std::sort(mem.begin() + off[c], mem.begin() + off[c + 1]);
+    }
+}
+
 // ---- aggregation ---------------------------------------------------------------------------------------------------
 // One vertex per part of R, numbered in label order; weights summed over the parts' members (vertex order) and their
 // edges (CSR order), so every row comes out the same whichever thread builds it. init: each new vertex starts in the
 // community of P its members are in (labelled by the community's lowest new vertex).
 template <class W>
-void aggregate(const G<W>& g, const i64* kf, const i32* R, const i32* P, i32* newid, Level& out,
+void aggregate(const G<W> g, const i64* kf, const i32* R, const i32* P, i32* newid, Level& out,
                std::vector<i64>& kf_out, i32* init, std::vector<i32>& ren, std::vector<i64>& off,
-               std::vector<i32>& mem, Buf<i32>& bidx, Buf<double>& bw, int T, std::vector<Scratch>& sc) {
+               std::vector<i32>& mem, int T, std::vector<Scratch>& sc) {
     const i32 n = g.n;
-    ren.assign(n, -1);
-    for (i32 u = 0; u < n; ++u) ren[R[u]] = 0;
-    i32 N = 0;
-    for (i32 c = 0; c < n; ++c)
-        if (ren[c] == 0) ren[c] = N++;
+    ren.resize(n);
+#pragma omp parallel num_threads(team(T)) if (T > 1)
+    {
+#pragma omp for schedule(static)
+        for (i32 c = 0; c < n; ++c) ren[c] = 0;
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u) st(ren[R[u]], 1);
+    }
+    const i32 N = (i32)prefix(ren.data(), n, T);  // ren[c]: c's number among the parts, when c is one
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
     for (i32 u = 0; u < n; ++u) newid[u] = ren[R[u]];
-    off.assign((size_t)N + 1, 0);
-    for (i32 u = 0; u < n; ++u) ++off[newid[u] + 1];
-    for (i32 c = 0; c < N; ++c) off[c + 1] += off[c];
+    group(n, newid, N, off, mem, T);
+#pragma omp parallel num_threads(team(T)) if (T > 1)
     {
-        std::vector<i64> pos(off.begin(), off.end() - 1);
-        for (i32 u = 0; u < n; ++u) mem[pos[newid[u]]++] = u;
+#pragma omp for schedule(static)
+        for (i32 c = 0; c < n; ++c) ren[c] = INT_MAX;  // now: community of P -> its lowest new vertex
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u) {
+            i32 cur = ld(ren[P[u]]);
+            while (newid[u] < cur &&
+                   !__atomic_compare_exchange_n(&ren[P[u]], &cur, newid[u], true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            }
+        }
     }
-    ren.assign(n, INT_MAX);  // now: community of P -> its lowest new vertex
-    for (i32 u = 0; u < n; ++u) ren[P[u]] = std::min(ren[P[u]], newid[u]);
-    kf_out.assign(N, 0);
-    std::vector<i64> ub((size_t)N + 1, 0);
-    std::vector<i32> cnt(N);
+    kf_out.resize(N);
+    std::vector<i64> ub((size_t)N + 1);
+    ub[N] = 0;
 #pragma omp parallel for schedule(dynamic, 256) num_threads(team(T)) if (T > 1)
     for (i32 C = 0; C < N; ++C) {
         i64 deg = 0, k = 0;
         for (i64 i = off[C]; i < off[C + 1]; ++i) {
             const i32 u = mem[i];
-            deg += g.ptr[u + 1] - g.ptr[u];
+            deg += g.end[u] - g.ptr[u];
             k += kf[u];
         }
-        ub[C + 1] = deg;
+        ub[C] = deg;
         kf_out[C] = k;
         init[C] = ren[P[mem[off[C]]]];
     }
-    for (i32 C = 0; C < N; ++C) ub[C + 1] += ub[C];
-    bidx.resize(ub[N]);  // kept from level to level: only the first, largest level maps new memory
-    bw.resize(ub[N]);
+    prefix(ub.data(), (i64)N + 1, T);
+    // Row C gets room for all its members' edges and keeps the gap after its distinct neighbours (no copy into a
+    // packed graph). The two levels' arrays are kept from level to level and never zeroed: only the first, largest
+    // level maps new memory, faulted in by the threads that fill it.
+    out.n = N;
+    out.ptr.swap(ub);
+    out.end.resize(N);
+    out.idx.resize(out.ptr[N]);
+    out.w.resize(out.ptr[N]);
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Scratch& s = sc[omp_get_thread_num()];
 #pragma omp for schedule(dynamic, 16)
         for (i32 C = 0; C < N; ++C) {
+            Scratch::Acc a = s.acc();
             for (i64 i = off[C]; i < off[C + 1]; ++i) {
                 const i32 u = mem[i];
-                for (i64 e = g.ptr[u]; e < g.ptr[u + 1]; ++e) s.add(newid[g.idx[e]], (double)g.w[e]);
+                scan<false>(g, g.ptr[u], g.end[u], newid, -1, a);
             }
-            const i64 b = ub[C];
-            for (size_t i = 0; i < s.cand.size(); ++i) {
-                bidx[b + i] = s.cand[i];
-                bw[b + i] = s.cw[i];
-            }
-            cnt[C] = (i32)s.cand.size();
+            s.put(a);
+            const i64 b = out.ptr[C];
+            std::copy(s.cand.begin(), s.cand.begin() + s.k, out.idx.begin() + b);
+            std::copy(s.cw, s.cw + s.k, out.w.begin() + b);
+            out.end[C] = b + s.k;
             s.clear();
         }
     }
-    out.n = N;
-    out.ptr.assign((size_t)N + 1, 0);
-    for (i32 C = 0; C < N; ++C) out.ptr[C + 1] = out.ptr[C] + cnt[C];
-    out.idx.resize(out.ptr[N]);
-    out.w.resize(out.ptr[N]);
-#pragma omp parallel for schedule(dynamic, 64) num_threads(team(T)) if (T > 1)
-    for (i32 C = 0; C < N; ++C) {
-        std::copy(bidx.begin() + ub[C], bidx.begin() + ub[C] + cnt[C], out.idx.begin() + out.ptr[C]);
-        std::copy(bw.begin() + ub[C], bw.begin() + ub[C] + cnt[C], out.w.begin() + out.ptr[C]);
-    }
+}
+
+template <class W>
+i64 edges(const G<W> g) {
+    i64 m = 0;
+    for (i32 u = 0; u < g.n; ++u) m += g.end[u] - g.ptr[u];
+    return m;
 }
 
 i32 distinct(i32 n, const i32* lab, std::vector<char>& seen, int T) {
@@ -568,7 +1036,7 @@ i32 distinct(i32 n, const i32* lab, std::vector<char>& seen, int T) {
         for (i32 u = 0; u < n; ++u) seen[u] = 0;
 #pragma omp for schedule(static)
         for (i32 u = 0; u < n; ++u)
-            if (!__atomic_load_n(&seen[lab[u]], __ATOMIC_RELAXED)) __atomic_store_n(&seen[lab[u]], (char)1, __ATOMIC_RELAXED);
+            if (!ld(seen[lab[u]])) st(seen[lab[u]], (char)1);
 #pragma omp for schedule(static) reduction(+ : k)
         for (i32 u = 0; u < n; ++u) k += seen[u];
     }
@@ -582,11 +1050,11 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
     const double t0 = now();
     const int T = std::max(1, p.threads);
     const Pin pin(p.pin ? T : 1);
+    const bool det = p.deterministic;
     Stats st;
     if (n <= 0) return st;
-    const G<W> g0{n, ptr, idx, w};
 
-    // vertex weights in fixed point: the largest power of two that keeps 2m below 2^61
+    // fixed point: the largest power of two that keeps 2m below 2^61
     std::vector<double> k(n);
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
     for (i32 u = 0; u < n; ++u) {
@@ -601,108 +1069,131 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
     if (two_m_d > 0) {
         int e2;
         std::frexp(two_m_d, &e2);
-        const int shift = std::min(1000, std::max(-1000, 61 - e2));
+        const int shift = std::min(1000, std::max(-1000, 61 - e2));  // G::shift; scale = 2^shift
         const double scale = std::ldexp(1.0, shift), inv_s = std::ldexp(1.0, -shift);
+        const G<W> g0{n, ptr, ptr + 1, idx, w, scale, shift};
         std::vector<i64> kf0(n);
-        for (i32 u = 0; u < n; ++u) kf0[u] = (i64)std::llround(k[u] * scale);
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
+        for (i32 u = 0; u < n; ++u) {
+            i64 x = 0;
+            for (i64 e = ptr[u]; e < ptr[u + 1]; ++e) x += g0.wt(e);
+            kf0[u] = x;
+        }
         i64 two_m = 0;
         for (i32 u = 0; u < n; ++u) two_m += kf0[u];
-        const double m = (double)two_m * inv_s / 2;
-        const double gam = p.resolution / (2 * m);
+        if (two_m > 0) {
+            const double gf = p.resolution / (double)two_m;
+            const double theta = p.randomness * scale;
 
-        std::vector<Scratch> sc(T);
+            std::vector<Scratch> sc(T);
 #pragma omp parallel for schedule(static, 1) num_threads(team(T)) if (T > 1)
-        for (int t = 0; t < T; ++t) sc[t].init(n);  // each thread touches its own arrays first
-        std::vector<i32> com(n), tgt(n), col(n), order(n), P(n), R(n), size(n), newid(n), map(n), init(n),
-            mem(n), ren, comms;
-        std::vector<i64> K(n), cstart, cstart0, off, kf, kf_next;
-        std::vector<i32> order0, col0;
-        std::vector<char> aff(n), seen;
-        std::vector<double> gv(n), Kr(n), cext(n);
-        Level lv[2];
-        Buf<i32> bidx;
-        Buf<double> bw;
+            for (int t = 0; t < T; ++t) sc[t].init(n);  // each thread touches its own arrays first
+            std::vector<i32> com(n), tgt, col, order(n), P(n), R(n), size(n), newid(n), map(n), init(n), mem(n), ren,
+                comms;
+            std::vector<i64> K(n), cstart, cstart0, off, kf, kf_next, Kr(n), cext(n);
+            std::vector<i32> order0, col0;
+            std::vector<char> aff(n), seen;
+            std::vector<double> gv;
+            if (det) {
+                tgt.resize(n);
+                col.resize(n);
+                gv.resize(n);
+            }
+            Level lv[2];
 
-        for (int it = 0; it < std::max(1, p.iterations); ++it) {
-            kf = kf0;
-            std::iota(map.begin(), map.end(), 0);
-            std::copy(q.begin(), q.end(), com.begin());
-            double tol = p.tolerance * m;
-            // One level on graph g (membership com): returns true when every community is one vertex.
-            auto level = [&](const auto& g, int lvl, Level& dst) -> bool {
-                const i32 nl = g.n;
-                const double tl = now();
-                const bool serial = nl < p.serial_below;
-                const u64 key = name(p.seed, lvl ? (u64)it : 0, (u64)lvl, COLOUR);  // level 0: the same every iteration
-                i32 ncol = 1;
-                if (lvl == 0 && !cstart0.empty()) {
-                    std::copy(order0.begin(), order0.end(), order.begin());
-                    std::copy(col0.begin(), col0.end(), col.begin());
-                    cstart = cstart0;
-                    ncol = (i32)cstart.size() - 1;
-                } else {
+            for (int it = 0; it < std::max(1, p.iterations); ++it) {
+                kf = kf0;
+                std::iota(map.begin(), map.end(), 0);
+                std::copy(q.begin(), q.end(), com.begin());
+                double tol = p.tolerance * (double)two_m / 2;
+                // One level on graph g (membership com): returns true when every community is one vertex.
+                auto level = [&](const auto& g, int lvl, Level& dst) -> bool {
+                    const i32 nl = g.n;
+                    const double tl = now();
+                    const bool serial = nl < p.serial_below;
+                    const u64 key = name(p.seed, lvl ? (u64)it : 0, (u64)lvl, COLOUR);  // level 0: same every iteration
+                    i32 ncol = 1;
                     if (serial) {
                         std::iota(order.begin(), order.begin() + nl, 0);
                         std::sort(order.begin(), order.begin() + nl,
                                   [key](i32 a, i32 b) { return mix(key ^ (u64)a) < mix(key ^ (u64)b); });
                         cstart.assign({0, (i64)nl});
-                    } else
-                        ncol = colour(g, key, col, order, cstart, sc[0]);
-                    if (lvl == 0) {
-                        order0.assign(order.begin(), order.begin() + nl);
-                        col0.assign(col.begin(), col.begin() + nl);
-                        cstart0 = cstart;
+                    } else if (det) {
+                        if (lvl == 0 && !cstart0.empty()) {
+                            std::copy(order0.begin(), order0.end(), order.begin());
+                            std::copy(col0.begin(), col0.end(), col.begin());
+                            cstart = cstart0;
+                            ncol = (i32)cstart.size() - 1;
+                        } else {
+                            ncol = colour(g, key, col, order, cstart, sc[0]);
+                            if (lvl == 0) {
+                                order0.assign(order.begin(), order.begin() + nl);
+                                col0.assign(col.begin(), col.begin() + nl);
+                                cstart0 = cstart;
+                            }
+                        }
                     }
-                }
-                const double tc = now();
+                    const double tc = now();
 #pragma omp parallel num_threads(team(T)) if (T > 1)
-                {
+                    {
 #pragma omp for schedule(static)
-                    for (i32 u = 0; u < nl; ++u) {
-                        K[u] = 0;
-                        aff[u] = 1;
+                        for (i32 u = 0; u < nl; ++u) {
+                            K[u] = 0;
+                            aff[u] = 1;
+                        }
+#pragma omp for schedule(static)
+                        for (i32 u = 0; u < nl; ++u) __atomic_fetch_add(&K[com[u]], kf[u], __ATOMIC_RELAXED);
                     }
-#pragma omp for schedule(static)
-                    for (i32 u = 0; u < nl; ++u) __atomic_fetch_add(&K[com[u]], kf[u], __ATOMIC_RELAXED);
-                }
-                const int L = lvl == 0 ? p.max_sweeps : UPPER_SWEEPS;
-                const int sw = move_nodes(g, kf.data(), 1.0 / inv_s, gam, tol, L, serial, col.data(), com.data(), K.data(),
-                                          aff.data(), tgt.data(), gv.data(), order, cstart, T, sc);
-                st.sweeps += sw;
-                ++st.levels;
-                const double tm = now();
-                const i32 nP = distinct(nl, com.data(), seen, T);
-                if (verbose())
-                    std::fprintf(stderr, "eca-leiden: it %d level %d: %d vertices, %d colours, %d sweeps, %d communities", it, lvl, nl,
-                                 ncol, sw, nP);
-                if (nP == nl) {
-                    if (verbose()) std::fprintf(stderr, ", %.3fs\n", now() - tl);
-                    return true;
-                }
-                std::copy(com.begin(), com.begin() + nl, P.begin());
-                refine(g, kf.data(), inv_s, gam, p.randomness, name(p.seed, (u64)it, (u64)lvl, REFINE), P.data(), K.data(),
-                       R.data(), Kr.data(), size.data(), cext.data(), off, mem, comms, T, sc);
-                const double tr = now();
-                i32 nR = distinct(nl, R.data(), seen, T);
-                if (nR == nl) {  // refinement merged nothing: aggregate on P (igraph)
-                    std::copy(P.begin(), P.begin() + nl, R.begin());
-                    nR = nP;
-                }
-                aggregate(g, kf.data(), R.data(), P.data(), newid.data(), dst, kf_next, init.data(), ren, off, mem, bidx, bw, T, sc);
+                    const int L = lvl == 0 ? p.max_sweeps : UPPER_SWEEPS;
+                    const int sw = det || serial
+                                       ? move_nodes(g, kf.data(), gf, tol, L, serial, col.data(), com.data(), K.data(),
+                                                    aff.data(), tgt.data(), gv.data(), order, cstart, T, sc, inv_s)
+                                       : move_async(g, kf.data(), gf, tol, L, com.data(), K.data(), aff.data(), T, sc,
+                                                    inv_s);
+                    st.sweeps += sw;
+                    ++st.levels;
+                    const double tm = now();
+                    const i32 nP = distinct(nl, com.data(), seen, T);
+                    if (verbose())
+                        std::fprintf(stderr,
+                                     "eca-leiden: it %d level %d: %d vertices, %lld edges, %d colours, %d sweeps, %d communities",
+                                     it, lvl, nl, (long long)edges(g), ncol, sw, nP);
+                    if (nP == nl) {
+                        if (verbose()) std::fprintf(stderr, ", %.3fs\n", now() - tl);
+                        return true;
+                    }
+                    std::copy(com.begin(), com.begin() + nl, P.begin());
+                    const u64 rkey = name(p.seed, (u64)it, (u64)lvl, REFINE);
+                    if (det)
+                        refine(g, kf.data(), gf, theta, rkey, P.data(), K.data(), R.data(), Kr.data(), size.data(),
+                               cext.data(), off, mem, comms, T, sc);
+                    else
+                        refine_async(g, kf.data(), gf, theta, rkey, P.data(), K.data(), R.data(), Kr.data(),
+                                     size.data(), cext.data(), T, sc);
+                    const double tr = now();
+                    i32 nR = distinct(nl, R.data(), seen, T);
+                    if (nR == nl) {  // refinement merged nothing: aggregate on P (igraph)
+                        std::copy(P.begin(), P.begin() + nl, R.begin());
+                        nR = nP;
+                    }
+                    aggregate(g, kf.data(), R.data(), P.data(), newid.data(), dst, kf_next, init.data(), ren, off, mem,
+                              T, sc);
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
-                for (i32 u = 0; u < n; ++u) map[u] = newid[map[u]];
-                std::copy(init.begin(), init.begin() + dst.n, com.begin());
-                kf.swap(kf_next);
-                tol /= p.tolerance_drop;
-                if (verbose())
-                    std::fprintf(stderr, ", %d parts, %.3fs (colour %.3f, move %.3f, refine %.3f, aggregate %.3f)\n", nR,
-                                 now() - tl, tc - tl, tm - tc, tr - tm, now() - tr);
-                return false;
-            };
-            bool done = level(g0, 0, lv[0]);
-            for (int lvl = 1, cur = 0; !done && lvl < 100; ++lvl, cur ^= 1) done = level(lv[cur].view(), lvl, lv[cur ^ 1]);
+                    for (i32 u = 0; u < n; ++u) map[u] = newid[map[u]];
+                    std::copy(init.begin(), init.begin() + dst.n, com.begin());
+                    kf.swap(kf_next);
+                    tol /= p.tolerance_drop;
+                    if (verbose())
+                        std::fprintf(stderr, ", %d parts, %.3fs (colour %.3f, move %.3f, refine %.3f, aggregate %.3f)\n",
+                                     nR, now() - tl, tc - tl, tm - tc, tr - tm, now() - tr);
+                    return false;
+                };
+                bool done = level(g0, 0, lv[0]);
+                for (int lvl = 1, cur = 0; !done && lvl < 100; ++lvl, cur ^= 1)
+                    done = level(lv[cur].view(), lvl, lv[cur ^ 1]);
 #pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
-            for (i32 u = 0; u < n; ++u) q[u] = com[map[u]];
+                for (i32 u = 0; u < n; ++u) q[u] = com[map[u]];
+            }
         }
     }
     // labels by community size, largest first; ties by lowest vertex
@@ -744,34 +1235,38 @@ template <class W>
 int check(i32 n, const i64* ptr, const i32* idx, const W* w, int threads) {
     const int T = std::max(1, threads);
     const Pin pin(T);
-    // Each edge above the diagonal looks up its mirror; the rows have no duplicates, so equal counts above and below
-    // the diagonal then mean every edge below is one of those mirrors (half the lookups of checking every edge)
+    // Rows must be strictly increasing (sorted, no duplicates; 5 otherwise: the caller sorts and sums them, then asks
+    // again). Symmetry in one pass in memory order: every edge {u, v} with weight x adds a 64-bit hash of (min, max,
+    // x) above the diagonal and subtracts it below, so the total is 0 when every edge has its mirror with the same
+    // weight, and a missing or different mirror leaves it 0 with probability 2^-64. (Looking up each mirror by
+    // binary search, random access, took 0.049 s for PBMC68k's 1.6 million edges on one thread: docs/experiments.md.)
     int bad = 0;
-    i64 up = 0, lo = 0;
-#pragma omp parallel for schedule(dynamic, 1024) num_threads(team(T)) if (T > 1) reduction(max : bad) reduction(+ : up, lo)
+    u64 sum = 0;
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(team(T)) if (T > 1) reduction(max : bad) reduction(+ : sum)
     for (i32 u = 0; u < n; ++u)
         for (i64 e = ptr[u]; e < ptr[u + 1]; ++e) {
             const i32 v = idx[e];
-            const double x = (double)w[e];
+            const W x = w[e];
             int b = 0;
-            if (v < 0 || v >= n)
+            if (e > ptr[u] && v <= idx[e - 1])
+                b = 5;
+            else if (v < 0 || v >= n)
                 b = 4;
             else if (!std::isfinite(x))
                 b = 3;
             else if (x < 0)
                 b = 2;
-            else if (v < u)
-                ++lo;
-            else if (v > u) {
-                ++up;
-                const i32* row = idx + ptr[v];
-                const i32* end = idx + ptr[v + 1];
-                const i32* f = std::lower_bound(row, end, u);
-                if (f == end || *f != u || w[ptr[v] + (f - row)] != w[e]) b = 1;
+            else if (v != u) {
+                const W y = x == 0 ? W(0) : x;  // -0 and 0: the same weight
+                u64 bits = 0;
+                std::memcpy(&bits, &y, sizeof y);
+                const u64 lo = (u64)(std::uint32_t)std::min(u, v), hi = (u64)(std::uint32_t)std::max(u, v);
+                const u64 h = mix(((hi << 32) | lo) ^ (bits * 0x9e3779b97f4a7c15ULL));
+                sum += v > u ? h : 0 - h;
             }
             bad = std::max(bad, b);
         }
-    return bad ? bad : up != lo ? 1 : 0;
+    return bad ? bad : sum != 0 ? 1 : 0;
 }
 
 template int check<float>(i32, const i64*, const i32*, const float*, int);
@@ -781,4 +1276,5 @@ template Stats leiden<double>(i32, const i64*, const i32*, const double*, const 
 template double quality<float>(i32, const i64*, const i32*, const float*, const i32*, double);
 template double quality<double>(i32, const i64*, const i32*, const double*, const i32*, double);
 
+}  // namespace EL_NS
 }  // namespace el

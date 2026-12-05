@@ -18,6 +18,7 @@ cdef extern from "eca_leiden.hpp" namespace "el":
         int max_sweeps
         int32_t serial_below
         cbool pin
+        cbool deterministic
 
     cdef cppclass Stats:
         int levels, sweeps
@@ -27,11 +28,13 @@ cdef extern from "eca_leiden.hpp" namespace "el":
     int check[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, int threads) nogil
     double quality[W](int32_t n, const int64_t* ptr, const int32_t* idx, const W* w, const int32_t* labels,
                       double resolution) nogil
+    const char* arch()
+    cbool use_arch(const char* name)
 
 
 def run(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, double resolution, int iterations,
         uint64_t seed, int threads, double randomness, double tolerance, double tolerance_drop, int max_sweeps,
-        int32_t serial_below, bint pin):
+        int32_t serial_below, bint pin, bint deterministic):
     """Labels (int32, 0 = largest community) and (levels, sweeps, seconds). w: float32 or float64, C-contiguous."""
     cdef Params p
     p.resolution = resolution
@@ -44,6 +47,7 @@ def run(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, double res
     p.max_sweeps = max_sweeps
     p.serial_below = serial_below
     p.pin = pin
+    p.deterministic = deterministic
     out = np.empty(n, dtype=np.int32)
     cdef int32_t[::1] o = out
     cdef const float[::1] wf
@@ -80,8 +84,18 @@ def score(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, const in
     return q
 
 
+def build():
+    """The build of the C++ core in use (one per CPU family)."""
+    return arch().decode()
+
+
+def use_build(str name):
+    """Switch to another build (tests, benchmarks); False when unknown or not runnable on this CPU."""
+    return bool(use_arch(name.encode()))
+
+
 def verify(const int64_t[::1] ptr, const int32_t[::1] idx, w, int32_t n, int threads):
-    """0 fine; 4 an index out of range, 3 a weight not finite, 2 a negative weight, 1 not symmetric."""
+    """0 fine; 5 a row not strictly increasing; 4 an index out of range, 3 a weight not finite, 2 a negative weight, 1 not symmetric."""
     cdef const float[::1] wf
     cdef const double[::1] wd
     cdef int bad

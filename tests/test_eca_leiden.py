@@ -48,9 +48,53 @@ def test_labels_by_size_and_dtype():
 def test_same_labels_for_any_thread_count(serial_below):
     a = knn_graph()
     for r in (0.5, 2.0):
-        ref = el.leiden(a, r, seed=3, num_threads=1, serial_below=serial_below)
+        ref = el.leiden(a, r, seed=3, num_threads=1, serial_below=serial_below, deterministic=True)
         for t in (2, 3, 4):
-            assert np.array_equal(el.leiden(a, r, seed=3, num_threads=t, serial_below=serial_below), ref)
+            assert np.array_equal(el.leiden(a, r, seed=3, num_threads=t, serial_below=serial_below, deterministic=True), ref)
+
+
+def test_same_labels_on_every_build():
+    """Deterministic mode: every build this CPU runs gives the same labels (integer weights, no FMA contraction)."""
+    from eca_leiden import _core
+
+    a = knn_graph()
+    here = _core.build()
+    runs = [b for b in ("sse2", "avx2", "znver2", "avx512", "skx", "znver4") if _core.use_build(b)]
+    try:
+        assert "sse2" in runs and len(runs) >= 2
+        for r in (0.5, 2.0):
+            _core.use_build("sse2")
+            ref = el.leiden(a, r, seed=5, num_threads=1, deterministic=True)
+            for b in runs:
+                _core.use_build(b)
+                for t in (1, 3):
+                    assert np.array_equal(el.leiden(a, r, seed=5, num_threads=t, deterministic=True), ref), (b, t)
+    finally:
+        _core.use_build(here)
+
+
+def test_fast_mode():
+    """One thread: the same labels for a seed. Several: about the deterministic mode's quality."""
+    a = knn_graph()
+    for r in (0.5, 2.0):
+        one = el.leiden(a, r, seed=2, num_threads=1)
+        assert np.array_equal(el.leiden(a, r, seed=2, num_threads=1), one)
+        det = el.quality(a, el.leiden(a, r, seed=2, num_threads=4, deterministic=True), r)
+        for lab in (one, el.leiden(a, r, seed=2, num_threads=4)):
+            assert el.quality(a, lab, r) >= det - 0.005, (r, el.quality(a, lab, r), det)
+
+
+def test_unsorted_rows():
+    """Rows out of order (or with duplicates) are sorted and summed, as scipy's canonical form."""
+    a = knn_graph(800)
+    ref = el.leiden(a, 1.0, num_threads=1)
+    b = a.copy()
+    for u in range(0, 800, 7):  # reverse some rows
+        s, e = b.indptr[u], b.indptr[u + 1]
+        b.indices[s:e], b.data[s:e] = b.indices[s:e][::-1].copy(), b.data[s:e][::-1].copy()
+    b = sp.csr_matrix((b.data, b.indices, b.indptr), shape=b.shape)
+    assert np.array_equal(el.leiden(b, 1.0, num_threads=2, deterministic=True), el.leiden(a, 1.0, num_threads=2, deterministic=True))
+    assert np.array_equal(el.leiden(b, 1.0, num_threads=1), ref)
 
 
 def test_quality_matches_igraph():
@@ -123,9 +167,11 @@ def test_leiden_many_is_leiden_one_by_one():
     a = knn_graph(3000)
     rs = [2.0, 0.3, 1.0, 0.3, 5.0]
     for threads in (1, 3, 8):
-        many = el.leiden_many(a, rs, seed=4, num_threads=threads)
+        many = el.leiden_many(a, rs, seed=4, num_threads=threads, deterministic=True)
         assert list(many) == [2.0, 0.3, 1.0, 5.0]
         for r, lab in many.items():
-            assert (lab == el.leiden(a, r, seed=4, num_threads=1)).all()
+            assert (lab == el.leiden(a, r, seed=4, num_threads=1, deterministic=True)).all()
+    for r, lab in el.leiden_many(a, rs, seed=4, num_threads=4).items():  # fast: one thread per resolution
+        assert (lab == el.leiden(a, r, seed=4, num_threads=1)).all()
     with pytest.raises(ValueError):
         el.leiden_many(a, [1.0, 0.0], num_threads=2)

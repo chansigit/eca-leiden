@@ -2,7 +2,8 @@
 
     labels = eca_leiden.leiden(connectivities, resolution=1.0, seed=0, num_threads=16)
 
-The result depends on the seed, not on the number of threads.
+deterministic=True: the labels depend on the seed only, not on the number of threads or on the CPU. The default
+(False) is faster; with one thread its labels depend on the seed only too.
 """
 
 import os
@@ -14,7 +15,9 @@ import scipy.sparse as sp
 from . import _core
 
 __version__ = "0.1.0"
-__all__ = ["leiden", "leiden_many", "quality", "default_iterations"]
+__all__ = ["leiden", "leiden_many", "quality", "default_iterations", "build"]
+
+build = _core.build  # the C++ core's build in use (one per CPU family; ECA_LEIDEN_ARCH=<name> forces one)
 
 
 def default_iterations(resolution):
@@ -23,27 +26,32 @@ def default_iterations(resolution):
     return 2 if resolution < 1 else 3
 
 
-_BAD = {4: "adjacency has indices out of range", 3: "adjacency has non-finite weights",
+_BAD = {5: "adjacency rows are not sorted", 4: "adjacency has indices out of range", 3: "adjacency has non-finite weights",
         2: "adjacency has negative weights", 1: "adjacency must be symmetric"}
 
 
 def _graph(adjacency, threads=1):
     """(indptr int64, indices int32, data float32/float64, n) of a square, symmetric, finite, non-negative matrix;
-    checked in C++ on `threads` (scipy's a != a.T took 0.05-0.11 s on one thread for 1.6-2.8 million edges)."""
+    checked in C++ on `threads` (scipy's a != a.T took 0.05-0.11 s on one thread for 1.6-2.8 million edges; the check
+    also finds rows not sorted or with duplicates, which only then are sorted and summed here)."""
     a = adjacency if sp.issparse(adjacency) else sp.csr_matrix(adjacency)
     a = sp.csr_matrix(a)
     if a.shape[0] != a.shape[1]:
         raise ValueError(f"adjacency must be square, got {a.shape}")
     if a.shape[0] >= 2**31 - 1:
         raise ValueError("at most 2**31 - 2 vertices")
-    if not a.has_canonical_format:
-        a = a.copy()
-        a.sum_duplicates()
     if a.dtype not in (np.float32, np.float64):
         a = a.astype(np.float64)
-    g = (np.ascontiguousarray(a.indptr, dtype=np.int64), np.ascontiguousarray(a.indices, dtype=np.int32),
-         np.ascontiguousarray(a.data), a.shape[0])
-    bad = _core.verify(*g, int(threads))
+    for sort in (False, True):
+        if sort:
+            a = a.copy()
+            a.has_sorted_indices = a.has_canonical_format = False  # sum_duplicates trusts these flags
+            a.sum_duplicates()
+        g = (np.ascontiguousarray(a.indptr, dtype=np.int64), np.ascontiguousarray(a.indices, dtype=np.int32),
+             np.ascontiguousarray(a.data), a.shape[0])
+        bad = _core.verify(*g, int(threads))
+        if bad != 5:
+            break
     if bad:
         raise ValueError(_BAD[bad])
     return g
@@ -51,7 +59,7 @@ def _graph(adjacency, threads=1):
 
 def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads, randomness=0.01,
            tolerance=1e-4, tolerance_drop=10.0, max_sweeps=6, serial_below=2048, pin_threads=True,
-           return_stats=False):
+           deterministic=False, return_stats=False):
     """Leiden communities of a symmetric weighted graph (scipy sparse; scanpy's obsp["connectivities"]).
 
     Optimises modularity with a resolution parameter, as scanpy's sc.tl.leiden(flavor="igraph") and
@@ -60,24 +68,28 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
     n_iterations: full Leiden runs, each starting from the previous one's result (None: default_iterations).
     randomness: refinement randomness (igraph's beta), edge-weight units; 0 = always the best part.
     max_sweeps: local-moving sweeps on the input graph (the aggregate graphs: up to 20).
-    num_threads: required. Same seed, same labels, whatever the number of threads.
+    num_threads: required.
+    deterministic: True: same seed, same labels, whatever the number of threads and the CPU (local moving colour by
+    colour, refinement one community per thread). False (default): faster; threads move vertices as soon as they
+    have decided, and refine all vertices at once, so several threads may give other labels from run to run (one
+    thread: same seed, same labels).
     """
     opt = _options(resolution, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
-                   serial_below)
+                   serial_below, deterministic)
     labels, stats = _run(_graph(adjacency, num_threads), resolution, int(num_threads), bool(pin_threads), opt)
     return (labels, dict(zip(("levels", "sweeps", "seconds"), stats))) if return_stats else labels
 
 
 def leiden_many(adjacency, resolutions, *, n_iterations=None, seed=0, num_threads, randomness=0.01, tolerance=1e-4,
-                tolerance_drop=10.0, max_sweeps=6, serial_below=2048, pin_threads=True):
-    """{resolution: labels} for several resolutions of one graph: the labels leiden() gives for each, computed
-    side by side. The threads are shared out among the resolutions (one each when there are at least as many
+                tolerance_drop=10.0, max_sweeps=6, serial_below=2048, pin_threads=True, deterministic=False):
+    """{resolution: labels} for several resolutions of one graph, computed side by side: with deterministic=True
+    (or one thread per resolution) the labels leiden() gives for each. The threads are shared out among the resolutions (one each when there are at least as many
     resolutions as threads), so they run at once; a single run uses many threads only partly (docs/experiments.md,
     section 10). With pinning (num_threads == the caller's CPUs) each group of threads gets its own CPUs.
     Memory: one run's working arrays (about 150 bytes per vertex) per resolution running at once."""
     rs = [float(r) for r in resolutions]
     opts = {r: _options(r, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
-                        serial_below) for r in rs}
+                        serial_below, deterministic) for r in rs}
     g = _graph(adjacency, num_threads)
     T = int(num_threads)
     k = max(1, min(len(set(rs)), T))
@@ -100,7 +112,7 @@ def leiden_many(adjacency, resolutions, *, n_iterations=None, seed=0, num_thread
 
 
 def _options(resolution, n_iterations, num_threads, seed, randomness, tolerance, tolerance_drop, max_sweeps,
-             serial_below):
+             serial_below, deterministic):
     if not resolution > 0:
         raise ValueError("resolution must be > 0")
     if int(num_threads) < 1:
@@ -109,14 +121,14 @@ def _options(resolution, n_iterations, num_threads, seed, randomness, tolerance,
     if it < 1:
         raise ValueError("n_iterations must be >= 1")
     return (it, int(seed) & (2**64 - 1), float(randomness), float(tolerance), float(tolerance_drop), int(max_sweeps),
-            int(serial_below))
+            int(serial_below), bool(deterministic))
 
 
 def _run(g, resolution, threads, pin, opt):
-    it, seed, randomness, tolerance, tolerance_drop, max_sweeps, serial_below = opt
+    it, seed, randomness, tolerance, tolerance_drop, max_sweeps, serial_below, det = opt
     ptr, idx, w, n = g
     return _core.run(ptr, idx, w, n, float(resolution), it, seed, threads, randomness, tolerance, tolerance_drop,
-                     max_sweeps, serial_below, pin)
+                     max_sweeps, serial_below, pin, det)
 
 
 def quality(adjacency, labels, resolution=1.0):
