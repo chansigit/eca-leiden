@@ -705,3 +705,13 @@ The deterministic mode hardly gains from 4 to 16 threads (lung_cross r 2, levels
 aggregate graph runs on one thread (0.020 of 0.146 s) and the first aggregate level's 20 sweeps over 22 colours, two
 barriers per colour, take 0.026-0.034 s at 4 and at 16 threads alike (about 30 microseconds per barrier across the
 two sockets). The fast mode has neither.
+
+## 31. The final speed table (`speed5.sh` -> `speed5-54767613.log`, `mkspeed.py`)
+
+b26f20e on one 16-CPU Xeon 5118 job, every column in the same job (README, Speed). On 16 threads the fast mode takes
+33-54 % of 9e779b9's time on the five graphs of 57,592 cells and more; against GVE-Leiden (one iteration) it is faster
+on PBMC68k and the lymph node (PBMC68k r 0.5: 0.075 against 0.133 s), level on the heart at r 0.5 (0.403 / 0.407 s),
+slower at r 2 (0.532 / 0.397 s, three iterations against one), with higher modularity everywhere (heart r 2: 0.762
+against 0.735-0.741; igraph 0.759). The plan's target (16 threads, PBMC68k r 0.5 faster than GVE at igraph's quality)
+is met. Deterministic labels identical at 1-16 threads on all 14 graph-resolution pairs. Single runs on a shared node
+move by 10-20 % (PBMC68k r 2 det T4: 0.248 s in `speed4`, 0.341 s here), so compare within one table only.
