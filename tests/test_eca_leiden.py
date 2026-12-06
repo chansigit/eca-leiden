@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 import eca_leiden as el
@@ -27,6 +28,14 @@ def knn_graph(n=3000, k=10, seed=0):
     d, i = cKDTree(x).query(x, k + 1)
     a = sp.csr_matrix((np.exp(-d[:, 1:]).ravel(), i[:, 1:].ravel(), np.arange(0, n * k + 1, k)), shape=(n, n))
     return a.maximum(a.T).tocsr().astype(np.float32)
+
+
+def connected(a, labels):
+    """Every community's vertices are joined by edges inside it."""
+    c = a.tocoo()
+    m = labels[c.row] == labels[c.col]
+    inside = sp.csr_matrix((np.ones(m.sum()), (c.row[m], c.col[m])), shape=a.shape)
+    return connected_components(inside, directed=False)[0] == labels.max() + 1
 
 
 def test_ring_of_cliques():
@@ -196,3 +205,11 @@ def test_workspace_same_labels():
         _core.use_build(here)
     with pytest.raises(TypeError):
         el.leiden(small, 1.0, num_threads=1, workspace=object())
+
+
+@pytest.mark.parametrize("det", [True, False])
+def test_communities_connected(det):
+    """A community the levels leave in pieces is split into them (docs/experiments.md 55)."""
+    a = knn_graph(3000, 5)
+    for r in (0.5, 2.0, 10.0, 50.0):
+        assert connected(a, el.leiden(a, r, num_threads=4, deterministic=det)), r

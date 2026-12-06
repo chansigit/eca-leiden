@@ -1283,6 +1283,48 @@ __global__ void k_iota(i32 n, i32* x) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
     if (u < n) x[u] = u;
 }
+// the communities' connected pieces, as the CPU build's pieces(): union-find over the edges of weight > 0 inside a
+// community, a root only ever hooked under a smaller one, so each piece ends as its smallest vertex; volatile reads
+// (other blocks hook and halve meanwhile)
+__device__ __forceinline__ i32 uf_find(i32* par, i32 x) {
+    volatile i32* p = par;
+    for (;;) {
+        const i32 a = p[x];
+        if (a == x) return x;
+        const i32 b = p[a];
+        if (b != a) p[x] = b;  // halving: b stays an ancestor of x
+        x = a;
+    }
+}
+// A warp per vertex (one thread per vertex waited on its longest row: 0.6 ms on 9,000 vertices, docs/experiments.md 55)
+template <class W>
+__global__ void k_pieces(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* q, i32* par) {
+    const i64 th = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    const i32 u = (i32)(th >> 5);
+    if (u >= n) return;
+    const i32 qu = q[u];
+    i32 ru = u;  // u's root as last found: still an ancestor of u, so the next find starts there
+    for (i64 e = ptr[u] + (th & 31); e < ptr[u + 1]; e += 32) {
+        i32 a = ru, b = idx[e];
+        if (b >= u || q[b] != qu || !(w[e] > 0)) continue;  // each edge once, from its larger end
+        for (;;) {
+            a = uf_find(par, a);
+            b = uf_find(par, b);
+            if (a == b) break;
+            if (a < b) {
+                const i32 t = a;
+                a = b;
+                b = t;
+            }
+            if (atomicCAS(par + a, a, b) == a) break;
+        }
+        ru = a < b ? a : b;  // the root u's tree reached (the smaller after a hook)
+    }
+}
+__global__ void k_pieces_flat(i32 n, i32* par) {
+    const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u < n) par[u] = uf_find(par, u);
+}
 __global__ void k_level_init(i32 n, const i32* com, const i64* kf, i64* K, i32* sz, unsigned char* aff) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
     if (u >= n) return;
@@ -1539,7 +1581,7 @@ struct ElgWork {
     int* hstat = nullptr;  // pinned: a level's sweeps, rounds, communities, parts
     int coop_move = 0, coop_ref = 0, coop_det = 0, coop_col = 0;  // resident kernels: blocks that fit at once
     Buf in_ptr, in_idx, in_w, w0, k, kf0, kf, kfn, com, q, map, sz, K, aff, R, Kr, kw, size, cext, act, tgt, wtr, pr,
-        seen, ren, newid, keys2, mem, off, low, ub, init, l0, bl, cnt, gkey, gval, tmp, wl[2], lcnt, dstat, chk;
+        seen, ren, newid, keys2, mem, off, low, ub, init, l0, bl, cnt, gkey, gval, tmp, wl[2], lcnt, dstat, chk, piece;
     Buf dcls[2], dorder[2], dcs[2], dncol, drank, dkey1, dkey2, dval, cflag, dfrm, dk2;  // deterministic mode (0: level 0's)
     Lv lv[2];
     ~ElgWork() {
@@ -1552,6 +1594,22 @@ namespace {
 
 // the Workspace on the current GPU: its stream, pinned counts and the resident kernels' grids; the GPU is asked first,
 // so a GPU that cannot run them leaves nothing behind (Codex review 2026-12-05)
+// The current GPU has code in this build (machine code for it, or PTX it can compile), else a plain error: the wheels
+// carry compute capability 7.0 and newer, and a TITAN Xp or P100 (6.x) would fail at the first kernel.
+void kernel_image() {
+    cudaFuncAttributes fa;
+    if (cudaFuncGetAttributes(&fa, k_move_level) == cudaSuccess) return;
+    cudaGetLastError();
+    int dev = 0, ma = 0, mi = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
+    cudaGetLastError();
+    throw std::runtime_error("GPU " + std::to_string(dev) + " has compute capability " + std::to_string(ma) + "." +
+                             std::to_string(mi) + ", this build has no code for it (the wheels: 7.0 and newer); " +
+                             "use eca_leiden.leiden on the CPU");
+}
+
 void ready(ElgWork& wk) {
     int dev = 0;
     CK(cudaGetDevice(&dev));
@@ -1561,6 +1619,7 @@ void ready(ElgWork& wk) {
                                      std::to_string(dev));
         return;
     }
+    kernel_image();
     int coop = 0, sms = 0, bm = 0, br = 0, bd = 0, bc = 0;
     CK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
@@ -1620,6 +1679,22 @@ struct Run {
         k_bins<<<blocks(n, 256), 256, 0, s>>>(n, ptr, end, len, nullptr, 1, 0, o, n, cnt);
         CK(cudaGetLastError());
         for (int i = 0; i < 3; ++i) lw[i] = o + (size_t)i * n;
+    }
+    // q's communities split into their connected pieces, numbered 0 .. k-1 in the order of their smallest vertex into
+    // par; returns k (union-find leaves par[u] = the smallest vertex of u's piece; numbered, canonical sorts k keys, not n)
+    template <class Wt>
+    i32 pieces(i32 n, const i64* ptr, const i32* idx, const Wt* w, const i32* q, i32* par) {
+        k_iota<<<blocks(n, 256), 256, 0, s>>>(n, par);
+        k_pieces<<<blocks((i64)n * 32, 256), 256, 0, s>>>(n, ptr, idx, w, q, par);
+        k_pieces_flat<<<blocks(n, 256), 256, 0, s>>>(n, par);
+        CK(cudaGetLastError());
+        i32* ren = W.ren.get<i32>((size_t)n + 1);
+        number(n, par, ren);
+        k_newid<<<blocks(n, 256), 256, 0, s>>>(n, par, ren, par);  // each thread reads and writes only par[u]
+        CK(cudaGetLastError());
+        CK(cudaMemcpyAsync(W.hstat + 6, ren + n, sizeof(int), cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        return W.hstat[6];
     }
     // q's labels (in [0, k)) by community size, largest first, ties by lowest vertex, into out (host)
     void canonical(i32 n, i32 k, const i32* q, i32* out) {
@@ -1994,6 +2069,17 @@ __attribute__((visibility("default"))) int elg_device_count() {
     return c;
 }
 
+// 1 when the current GPU can run this build's kernels, else 0 (the reason in elg_error())
+__attribute__((visibility("default"))) int elg_usable() {
+    try {
+        kernel_image();
+        return 1;
+    } catch (const std::exception& e) {
+        last_error = e.what();
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) void* elg_work_new() {
     try {
         return new ElgWork;
@@ -2052,10 +2138,15 @@ __attribute__((visibility("default"))) int elg_leiden(int n, const std::int64_t*
                       tolerance_drop, max_sweeps, deterministic != 0, st);
         if (verbosity() > 0) CK(cudaStreamSynchronize(s));
         const double tp = now();
-        run.canonical(n, st.top < 0 ? n : st.top, wk.q.get<i32>(n), out);
+        i32* pc = wk.piece.get<i32>(n);
+        const i32 k = wdouble ? run.pieces(n, dptr, didx, (const double*)dw, wk.q.get<i32>(n), pc)
+                              : run.pieces(n, dptr, didx, (const float*)dw, wk.q.get<i32>(n), pc);
+        const double tc = now();
+        run.canonical(n, k, pc, out);
         st.seconds = now() - t0;
         if (verbosity() > 0)
-            std::fprintf(stderr, "eca-leiden-gpu: partition %.4f, canonical %.4f\n", tp - t0, st.seconds - (tp - t0));
+            std::fprintf(stderr, "eca-leiden-gpu: partition %.4f, pieces %.4f, canonical %.4f\n", tp - t0, tc - tp,
+                         st.seconds - (tc - t0));
         if (stats) {
             stats[0] = st.levels;
             stats[1] = st.sweeps;

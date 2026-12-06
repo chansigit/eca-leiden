@@ -1234,7 +1234,7 @@ struct Work {
     std::vector<double> k, gv, kw;
     std::vector<i64> kf0, K, Kr, cext, cstart, cstart0, off, kf, kf_next, cnt, wtr;
     std::vector<i32> q, com, P, R, size, newid, map, init, tgt, col, order, mem, ren, order0, col0, first, ids, lab,
-        rtmp, rl[REFINE_WAVES];
+        rtmp, piece, rl[REFINE_WAVES];
     std::vector<char> aff, seen, act;
     Level lv[2];
     bool done = true;  // false while a call runs: one that did not finish (bad_alloc) may have left a scan open
@@ -1431,6 +1431,45 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
     wk.done = true;
 }
 
+// The communities split into their connected pieces (edges of weight > 0 inside a community): the levels can leave a
+// community that is not connected (2 of 42 deterministic runs of 0.2.0, docs/experiments.md 54), and two groups of
+// vertices with no edge between them should not share a label; splitting one only raises the modularity. Union-find
+// on the team: a root is only ever hooked under a smaller one, so each piece ends as its smallest vertex whatever the
+// threads' order (the GPU build: the same pieces).
+template <class W>
+void pieces(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* q, i32* par, int T) {
+    auto find = [par](i32 x) {
+        for (;;) {
+            const i32 p = ld(par[x]);
+            if (p == x) return x;
+            const i32 gp = ld(par[p]);
+            if (gp != p) st(par[x], gp);  // halving: gp stays an ancestor of x
+            x = p;
+        }
+    };
+#pragma omp parallel num_threads(team(T)) if (T > 1)
+    {
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u) par[u] = u;
+#pragma omp for schedule(dynamic, 1024)
+        for (i32 u = 0; u < n; ++u)
+            for (i64 e = ptr[u]; e < ptr[u + 1]; ++e) {
+                i32 a = u, b = idx[e];
+                if (b >= a || q[b] != q[a] || !(w[e] > 0)) continue;  // each edge once, from its larger end
+                for (;;) {
+                    a = find(a);
+                    b = find(b);
+                    if (a == b) break;
+                    if (a < b) std::swap(a, b);
+                    i32 x = a;
+                    if (__atomic_compare_exchange_n(&par[a], &x, b, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
+                }
+            }
+#pragma omp for schedule(static)
+        for (i32 u = 0; u < n; ++u) st(par[u], find(u));
+    }
+}
+
 // labels by community size, largest first; ties by lowest vertex
 void canonical(i32 n, const i32* q, i32* out, Work& wk) {
     auto& cnt = wk.cnt;
@@ -1464,9 +1503,14 @@ Stats leiden(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& p,
     Work& wk = work ? *static_cast<Work*>(work) : *own;
     partition(n, ptr, idx, w, p, wk, st);
     const double tp = now();
-    canonical(n, wk.q.data(), out, wk);
+    wk.piece.resize(n);
+    pieces(n, ptr, idx, w, wk.q.data(), wk.piece.data(), T);
+    const double tc = now();
+    canonical(n, wk.piece.data(), out, wk);
     st.seconds = now() - t0;
-    if (verbose()) std::fprintf(stderr, "eca-leiden: partition %.3f, canonical %.3f\n", tp - t0, st.seconds - (tp - t0));
+    if (verbose())
+        std::fprintf(stderr, "eca-leiden: partition %.3f, pieces %.3f, canonical %.3f\n", tp - t0, tc - tp,
+                     st.seconds - (tc - t0));
     return st;
 }
 

@@ -30,6 +30,7 @@ def _load():
             c = ctypes
             lib.elg_error.restype = c.c_char_p
             lib.elg_device_count.restype = c.c_int
+            lib.elg_usable.restype = c.c_int
             lib.elg_work_new.restype = c.c_void_p
             lib.elg_work_free.argtypes = [c.c_void_p]
             lib.elg_leiden.restype = c.c_int
@@ -43,9 +44,10 @@ def _load():
 
 
 def available():
-    """True when the library loads and sees a GPU."""
+    """True when the library loads and the current GPU can run it (compute capability 7.0 or newer in the wheels)."""
     try:
-        return _load().elg_device_count() > 0
+        lib = _load()
+        return lib.elg_device_count() > 0 and lib.elg_usable() == 1
     except OSError:
         return False
 

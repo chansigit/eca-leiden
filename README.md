@@ -21,7 +21,8 @@ PyPI has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.
 The wheels hold the GPU part too: machine code for NVIDIA GPUs of compute capability 7.0 to 9.0 (V100, T4 and the
 RTX 20 series, A100 and A30, the RTX 30 series, L40S and the RTX 40 series, H100) and PTX, which newer GPUs compile
 on first use. It needs only the NVIDIA driver (one for CUDA 12; tested with 550): the CUDA runtime is linked in, and
-CuPy is needed only to pass a matrix that is already on the GPU.
+CuPy is needed only to pass a matrix that is already on the GPU. On an older GPU (compute capability 6.x: P100, TITAN
+Xp) `gpu.available()` is False and a call says to use the CPU.
 
 ## Use
 
@@ -76,9 +77,11 @@ edges.
 
 Original Leiden as igraph runs it: local moving, refinement (only well-connected vertices move, into a part chosen
 at random with weight exp(gain / randomness)), aggregation of the refined partition with the aggregate graph
-starting from the unrefined one, igraph's stopping rule, `n_iterations` runs. The data layout (CSR, one dense
-scratch array per thread instead of hash maps, only affected vertices revisited) follows GVE-Leiden (Sahu 2023);
-the code is our own.
+starting from the unrefined one, igraph's stopping rule, `n_iterations` runs. At the end every community is split
+into its connected pieces (edges of weight > 0 inside it): the levels can leave one in pieces (3 of 84 runs on our
+graphs), and two groups of cells with no edge between them should not share a label. The data layout (CSR, one dense
+scratch array per thread instead of hash maps, only affected vertices revisited) follows GVE-Leiden (Sahu 2023); the
+code is our own.
 
 Every weight is a 64-bit integer: the input's float or double weights times a power of two that keeps the total just
 below 2^61, the fraction cut off. Integer sums do not depend on the order of the additions, so vector instructions,
@@ -243,6 +246,10 @@ cuGraph's in 13 (by up to 0.035). The GPU deterministic mode takes 2.3-3.6 and 2
 (1.5-2.5 and 1.4-2.6 times rapids-singlecell's) and 1/1.4 to 1/7.4 and 1/1.2 to 1/7.0 of the CPU deterministic
 mode's on 16 threads, for the same labels.
 
+The tables are 0.2.0's. 0.2.1 splits the communities into their connected pieces at the end of a call (above), which
+takes 1-3 % of a call on the CPU; on the L40S the fast mode takes 0-7 % more time than 0.2.0's (median 4 %; the
+parse-5M heart 24.5 against 22.9 ms at r 0.5), the deterministic mode 1-3 % (docs/experiments.md, section 55).
+
 ## Build and test
 
 ```bash
@@ -258,7 +265,7 @@ uses `-ffp-contract=off`.
 The release wheels come from `tools/build-wheels.sh` (apptainer; CUDA_HOME names the CUDA toolkit for the GPU part,
 built once for all wheels in the manylinux_2_28 image): `general` builds them in the manylinux_2_28 image for
 CPython 3.9 to 3.13; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's compute image, its
-version marked with the commit (`0.2.0+g<commit>`).
+version marked with the commit (`0.2.1+g<commit>`).
 
 The C++ core is compiled six times, for x86-64 (any 64-bit x86 CPU), x86-64-v3 (AVX2), AMD Zen 2, x86-64-v4
 (AVX-512), Intel Skylake-SP and AMD Zen 4, each with `-O3 -ffp-contract=off` and without `-ffast-math`; the newest

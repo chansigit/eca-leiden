@@ -1,13 +1,13 @@
-"""eca_leiden.gpu: skipped without a CUDA GPU."""
+"""eca_leiden.gpu: skipped without a CUDA GPU of compute capability 7.0 or newer."""
 import numpy as np
 import pytest
 import scipy.sparse as sp
 
 import eca_leiden as el
 from eca_leiden import gpu
-from test_eca_leiden import knn_graph, ring_of_cliques
+from test_eca_leiden import connected, knn_graph, ring_of_cliques
 
-pytestmark = pytest.mark.skipif(not gpu.available(), reason="no CUDA GPU")
+pytestmark = pytest.mark.skipif(not gpu.available(), reason="no CUDA GPU this build runs on")
 
 
 @pytest.mark.parametrize("det", [False, True])
@@ -71,3 +71,10 @@ def test_cupy_input(dtype):
     a = knn_graph().astype(dtype)
     ref = gpu.leiden(a, 1.0, deterministic=True)
     assert np.array_equal(gpu.leiden(cpx.csr_matrix(a), 1.0, deterministic=True), ref)
+
+
+@pytest.mark.parametrize("det", [True, False])
+def test_communities_connected(det):
+    a = knn_graph(3000, 5)
+    for r in (0.5, 2.0, 10.0, 50.0):
+        assert connected(a, gpu.leiden(a, r, deterministic=det)), r

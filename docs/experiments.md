@@ -1610,3 +1610,58 @@ more); a clean timing needs an idle node.
 them raises the modularity by 0.000003 and 0.000002: nothing for the score, but two groups of cells with no edge
 between them carry one label. Probably from aggregating on the local-moving partition when the refinement merged
 nothing (as igraph does), which keeps such a community as one vertex; not checked. No V-cycle run had one.
+
+## 55. 0.2.1: communities split into their connected pieces (`cmp_pieces.py` -> `cmp_pieces-1.log`, `probe_knn.py`, `t_pieces_cost.py` -> `pieces_cost16.log`, `pieces_cost1.log`; GPU: `check-r2.sh` -> `check-r2-1.log` (A30), `check-r2-54925766.log` (L40S), `check-r4-1.log`; `t_vb_gpu.py`, `vb_cmp.sh`; `pieces-l40s.sh` -> `pieces-l40s-54926927.log`; `check-oldgpu.sh` -> `check-oldgpu-54926091.log`)
+
+Owner 2026-12-06, after section 54: no V-cycle, but no community in pieces either. At the end of a call, before the
+labels are ranked, every community is split into its connected pieces (edges of weight > 0 inside it): union-find
+over those edges, a root only ever hooked under a smaller root (compare-and-swap), so each piece ends as its smallest
+vertex whatever the order of the threads, and the CPU and the GPU find the same pieces. Labels change only where a
+community was not connected; the deterministic mode stays identical on the CPU and the GPU.
+
+**Against 0.2.0 on the CPU** (seven graphs x r 0.5, 2, 10 x seeds 0, 1; deterministic on 4 threads and fast on one:
+84 runs): 81 identical, 3 split exactly (0.2.0's labels with one community cut in two), none changed otherwise:
+
+| run | modularity 0.2.0 | 0.2.1 |
+|---|---|---|
+| PBMC68k cross-sample, r 2, seed 0, deterministic | 0.690883 | 0.690886 |
+| lymph node, r 10, seed 0, fast | 0.641473 | 0.641474 |
+| parse-5M heart, r 0.5, seed 0, deterministic | 0.879983 | 0.879985 |
+
+The fast mode on 4 threads (run to run different) left no community in pieces either. On the suite's synthetic kNN
+graphs (3,000, 1,500 and 800 vertices with k 10, 3,000 with k 5; three graph seeds, r 0.5-20, five seeds, both modes:
+720 runs) 0.2.0 never left one, so `test_communities_connected` guards the property but would not have caught 0.2.0.
+
+**CPU cost** (`ECA_LEIDEN_VERBOSE` prints partition / pieces / canonical seconds; Xeon 5118 node, other sessions'
+load on it): 16 threads 2-5 ms on PBMC68k and the lymph node (calls of 0.08-0.38 s), 7-26 ms on the heart (0.56-1.54
+s); one thread 1.2-3.3 % of a call. 1-3 % either way.
+
+**GPU.** On an A30 (MIG 1g.6gb, dev partition) and an L40S: the suite (30 passed, the new connectivity tests among
+them), deterministic labels as the CPU's in 42 of 42 cases, the review and canonical cases as before. Communities in
+pieces, the same 42 runs in each mode: 0.2.0 deterministic 2 (the CPU's two cases), fast 0 on one run and 1 on two
+others (heart r 0.5 seed 0 on the L40S, r 2 seed 1 on the A30; the fast mode differs from run to run); 0.2.1 none.
+
+GPU time, whole calls against 0.2.0 in the same job (`t_time.py`, CuPy input unless said):
+
+| version of the pieces step | A30 slice fast | L40S fast (host input) | L40S deterministic |
+|---|---|---|---|
+| one thread per vertex, ranks over n bins | +1.7-11.9 %, median 3.7 % | +3.5-13.6 %, median 9.0 % (7.1 %) | +1.3-5.1 %, median 3.2 % |
+| pieces numbered 0..k-1 before ranking | median 3.3 % | +0-12.7 %, median 7.7 % (7.0 %) | median 3.0 % |
+| a warp per vertex | | +0-8.2 %, median 4.2 % (3.7 %) | median 1.5 % |
+| a warp per vertex, u's root kept between its edges (0.2.1) | | -1.5-7.0 %, median 3.9 % (3.7 %) | +0.8-3.0 %, median 1.5 % |
+
+The step itself (A30 slice, `ECA_LEIDEN_VERBOSE`), osp sample (9,007 vertices) / PBMC68k / heart: one thread per
+vertex 0.60 / 0.88 / 2.9 ms; a warp per vertex 0.12 / 0.60 / 3.15 ms; with the root kept 0.10 / 0.60 / 3.10 ms. One
+thread per vertex waited on its longest row (up to about 300 edges, each a chain of dependent loads); a warp per
+vertex removes that on small graphs. Rejected: starting the union-find from each vertex's smallest neighbour in its
+community (shallower trees, but one more pass over the edges: heart 3.4 ms), and ranking only k numbered pieces
+instead of n bins (no gain: the radix sort over n keys was not the cost). On large graphs the step is the edges inside
+communities, each a random read of the neighbour's community and its root: heart on the L40S 24.5 against 22.9 ms at
+r 0.5, 34.3 against 33.0 ms at r 2. The README's tables stay 0.2.0's, with this cost stated under them.
+
+**GPUs without code in the build.** 0.2.0 on a TITAN Xp (compute capability 6.1; Sherlock's gpu partition has them
+and P100s) said `available()` True and every call failed with CUDA's "no kernel image is available". 0.2.1 checks the
+current GPU for the kernels' code (`cudaFuncGetAttributes`) when the library is asked (`gpu.available()`, now False
+there) and before the first call on a Workspace, whose error now reads "GPU 0 has compute capability 6.1, this build
+has no code for it (the wheels: 7.0 and newer); use eca_leiden.leiden on the CPU". On the TITAN Xp: the GPU tests
+skipped, 16 passed, the CPU call fine.
