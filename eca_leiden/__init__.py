@@ -14,7 +14,7 @@ import scipy.sparse as sp
 
 from . import _core
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["leiden", "leiden_many", "quality", "default_iterations", "build", "Workspace"]
 
 build = _core.build  # the C++ core's build in use (one per CPU family; ECA_LEIDEN_ARCH=<name> forces one)
@@ -70,10 +70,11 @@ def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, num_threads,
     randomness: refinement randomness (igraph's beta), edge-weight units; 0 = always the best part.
     max_sweeps: local-moving sweeps on the input graph (the aggregate graphs: up to 20).
     num_threads: required.
-    deterministic: True: same seed, same labels, whatever the number of threads and the CPU (local moving colour by
-    colour, refinement one community per thread). False (default): faster; threads move vertices as soon as they
-    have decided, and refine all vertices at once, so several threads may give other labels from run to run (one
-    thread: same seed, same labels).
+    deterministic: True: same seed, same labels, whatever the number of threads and the CPU, and the same labels as
+    eca_leiden.gpu's deterministic mode (local moving colour by colour, refinement in rounds, each deciding on the
+    state before it). False (default): faster; threads move vertices as soon as they have decided, and refine all
+    vertices at once, so several threads may give other labels from run to run (one thread: same seed, same labels).
+    serial_below: fast mode: graphs with fewer vertices are moved one vertex at a time.
     workspace: a Workspace to keep this call's memory for the next calls given the same one (calls in a row on one
     graph: a search over resolutions); the labels are the same with or without.
     """

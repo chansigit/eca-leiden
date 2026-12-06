@@ -19,10 +19,10 @@ struct Params {
     double tolerance = 1e-4;    // a level's local moving stops when a sweep gains less than tolerance (modularity units)
     double tolerance_drop = 10; // ... divided by this at each further level
     int max_sweeps = 6;         // local-moving sweeps on the input graph (20 on the aggregate graphs)
-    i32 serial_below = 2048;    // graphs with fewer vertices than this are moved one vertex at a time
+    i32 serial_below = 2048;    // fast mode: graphs with fewer vertices than this are moved one vertex at a time
     bool pin = true;            // pin one thread per CPU when threads == the caller's CPU count
-    bool deterministic = false; // true: the same labels for a seed whatever the threads; false: faster (one thread:
-                                // the same labels for a seed too)
+    bool deterministic = false; // true: the same labels for a seed whatever the threads (and as the GPU build's
+                                // deterministic mode); false: faster (one thread: the same labels for a seed too)
 };
 
 struct Stats {

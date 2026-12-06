@@ -764,3 +764,737 @@ against 2.6 s; the pairs compare within it). On dev the calls with a Workspace t
 on (some 12,000 when an aggregate level outgrows its array once). On the two-socket Xeon they still take 0-68,000
 minor faults per call: the kernel's NUMA balancing unmaps pages to sample where they are used (hinting faults, no
 zeroing); the single-socket dev node shows none.
+
+## 34. GPU baselines: cuGraph and rapids-singlecell's new engine (`gpu-base.sh`: `bench_cugraph.py`, `bench_rsc.py`)
+
+Owner 2026-12-04: a GPU version, to beat cuGraph, then (after the survey) rapids-singlecell's native CUDA Leiden
+(PR #837 by Intron7, head 42328b8, unmerged; its own numbers: 100,000 cells 0.008 s, 1,000,000 0.034 s on an RTX PRO
+6000). cuGraph 25.12.2 installed beside the science image (`--no-deps` into its own folder, with the dask packages its
+import needs); rsc built from the PR as a cp313 wheel (CUDA 12.8, sm 80/89/90) in its own Python 3.13 environment
+(cupy 14, cuml/cuvs for its package import). Calls: cuGraph `leiden(G, resolution, random_state)` on a graph built
+beforehand from a CuPy CSR (build not timed: 0.002-0.02 s); rsc's engine call `_leiden_rsc` from a CuPy CSR on the
+GPU, n_iterations as eca-leiden's default (2 below r 1, 3 from 1). Seeds 0-2, best of 3 per seed after a warm-up,
+mean over seeds; modularity by `eca_leiden.quality`. eca-leiden's CPU fast mode on the GPU node's 16 CPUs (Xeon
+6426Y with the L40S) for reference.
+
+| graph (cells) | r | cuGraph L40S | cuGraph H100 | rsc L40S | rsc H100 | eca CPU T16 | modularity cuGraph / rsc / eca CPU |
+|---|---|---|---|---|---|---|---|
+| osp_sample (9,007) | 0.5 | 0.049 | 0.062 | 0.0072 | 0.0083 | 0.0070 | 0.7851 / 0.7854 / 0.7811 |
+| | 2 | 0.059 | 0.079 | 0.0105 | 0.0123 | 0.0101 | 0.5716 / 0.5821 / 0.5803 |
+| lung_zoom (17,756) | 0.5 | 0.102 | 0.121 | 0.0074 | 0.0088 | 0.0109 | 0.8702 / 0.8756 / 0.8777 |
+| | 2 | 0.098 | 0.120 | 0.0103 | 0.0122 | 0.0144 | 0.7588 / 0.7768 / 0.7750 |
+| pbmc_T (57,592) | 0.5 | 0.098 | 0.113 | 0.0109 | 0.0120 | 0.0350 | 0.7927 / 0.8088 / 0.8128 |
+| | 2 | 0.174 | 0.205 | 0.0164 | 0.0181 | 0.0501 | 0.5980 / 0.6214 / 0.6199 |
+| lung_cross (58,712) | 0.5 | 0.152 | 0.178 | 0.0094 | 0.0107 | 0.0284 | 0.9390 / 0.9413 / 0.9404 |
+| | 2 | 0.153 | 0.176 | 0.0137 | 0.0155 | 0.0364 | 0.8640 / 0.8714 / 0.8696 |
+| pbmc_cross (67,573) | 0.5 | 0.122 | 0.135 | 0.0109 | 0.0122 | 0.0374 | 0.8190 / 0.8532 / 0.8531 |
+| | 2 | 0.203 | 0.229 | 0.0162 | 0.0181 | 0.0535 | 0.6748 / 0.6927 / 0.6921 |
+| lymph (122,695) | 0.5 | 0.171 | 0.181 | 0.0134 | 0.0143 | 0.0631 | 0.8805 / 0.8901 / 0.8880 |
+| | 2 | 0.180 | 0.193 | 0.0188 | 0.0203 | 0.0839 | 0.7822 / 0.7943 / 0.7921 |
+| heart360 (360,570) | 0.5 | 0.619 | 0.478 | 0.0261 | 0.0233 | 0.207 | 0.8743 / 0.8735 / 0.8780 |
+| | 2 | 0.495 | 0.395 | 0.0388 | 0.0343 | 0.269 | 0.7527 / 0.7633 / 0.7616 |
+
+- cuGraph is slower than eca-leiden's CPU fast mode on 16 CPUs on every graph, and its modularity is lower by up to
+  0.035 (pbmc_cross r 0.5): one Leiden iteration, greedy refinement.
+- rsc's engine is the real target: modularity level with eca-leiden's CPU, 3-8 times faster than it. It is not faster
+  on the H100 than on the L40S below 360,000 cells: its time is mostly per-step overhead (launches, host round trips),
+  not arithmetic. Two iterations instead of three at r 2: 25-30 % less time. A scipy matrix on the host costs it
+  0.001-0.009 s more (the copy).
+- Its labels are the same on both GPUs (same modularity to the last digit per seed): deterministic.
+
+Targets for eca-leiden on a GPU (plan, phase 0): the fast mode faster than rsc's engine on the L40S and the H100 with
+the same iterations, at the CPU version's quality line (section 26's comparison with igraph).
+
+## 35. A first GPU fast mode (`src/gpu/leiden.cu`, `eca_leiden/gpu.py`; `t_gpu.py`, `t_q.py`, `t_vb.py`)
+
+The CPU algorithm on a GPU, one call = one stream, all levels on the device, labels made canonical on the host:
+
+- Local moving: one warp per vertex up to degree 128 (communities merged in a shared-memory hash of 256 slots), one
+  block of 256 threads up to 1,024 (2,048 slots), longer rows a hash in global memory; vertices binned by degree once
+  per level. Asynchronous like the CPU fast mode: a vertex reads the community totals as they are. The CPU's rules:
+  6 sweeps on the input graph, 20 above; igraph's tolerance; only vertices next to a move are rescanned.
+- Refinement in rounds: every singleton still free draws its target (Gumbel-max over exp(gain / theta), the random
+  numbers named by seed, iteration, level and vertex), then a move stands when its target does not move in the same
+  round (pairs that choose each other: the larger id moves). Up to 32 rounds; stops when a round accepts nothing.
+- Aggregation: flags and a CUB scan number the parts, a radix sort groups vertices by part, each new row merged by
+  the same hashes; the next level starts from the parts' communities (the CPU's choice).
+- Weights in 64-bit fixed point as on the CPU; `--fmad=false`. Buffers grow only, kept in a `Workspace` across calls.
+
+The first version collapsed on one call (pbmc_cross r 2 seed 1: 2 communities, modularity -0.03): with tens of
+thousands of vertices deciding at once, many joined the same community on gains computed before the others arrived.
+Fix kept: a move adds the vertex's degree to its target's total with one atomic and recomputes the gain with the
+total it gets back; a gain no longer positive undoes the move. A singleton moves into another singleton only towards
+the smaller label (the pairs that swapped forever). After that, five seeds on six graphs at r 0.5/2 (`t_q-2.log`):
+modularity within the CPU fast mode's seed spread everywhere. On a 1/4 A30 (14 SMs, dev partition) PBMC68k's
+cross-sample graph r 0.5 took 0.038 s, r 2 0.055 s; heart360 0.21/0.29 s.
+
+Where a call goes (`t_vb.py`, pbmc_cross r 0.5, 1/4 A30, synchronised after each step): 0.037 s = moving 0.013,
+refinement 0.016, aggregation 0.008; 13 levels, 70 sweeps, 51 refinement rounds. Level 0 of each iteration: 7-8
+refinement rounds; level 1 of iteration 0 hits the 20-sweep cap.
+
+## 36. GPU quality: who decides at once (`t_line.py`, `arms.sh`; `line-*.tsv`, `arms-s1..s6.log`)
+
+Section 26's quality line (six graphs x r 0.1-10 x five seeds, mean modularity minus igraph's mean in 1e-4, cells
+above igraph's mean, cells below igraph's lowest seed) on the 1/4 A30. The CPU fast mode on 4 threads gives +19.5 to
++20.2, 39-43 above, 0-3 below. Switches compiled in for these arms only (environment variables, read once):
+
+| arm | vs igraph | above | below |
+|---|---|---|---|
+| as above, four repeats (no seed fixes the GPU's order) | +14.8, +16.2, +15.9, +15.8 | 37-41 | 1-6 |
+| moving one vertex at a time below 2,048 vertices | +16.1 | 41 | 3 |
+| refinement one vertex at a time below 2,048 | +14.4 | 37 | 2 |
+| both below 2,048 | +15.5 | 38 | 4 |
+| moving one at a time on every level | +16.1 | 41 | 2 |
+| refinement one at a time on every level | +16.6 | 37 | 5 |
+| both one at a time everywhere, vertices in blocks of 256 by seed (the CPU's order) | +18.3 | 40 | 3 |
+| both one at a time everywhere, random vertex order | +18.0 | 42 | 0 |
+| refinement as a forest: every free vertex joins its best target, the trees merged at once | +11.6 | 37 | 4 |
+| vertices split by their random key into 4 waves per sweep (moving) | +15.8 | 41 | 3 |
+| 4 waves per refinement round | +18.1 | 39 | 4 |
+| 4 waves in both | **+19.9** | **42** | **1** |
+
+- The GPU code is Leiden as the CPU runs it: one vertex at a time everywhere comes back to +18. The 4-5 points lost
+  are the price of deciding at once, in moving and in refinement alike; no single level is to blame.
+- Forest refinement (the trees of best targets, as greedy GPU codes do): rejected, worst of all (pbmc_T r 0.3 -53).
+- 4 waves in both: as good as the CPU fast mode. Each wave sees the moves of the waves before. Cost: up to 4 times
+  the launches per sweep and round, measured next.
+
+## 37. GPU speed: worklists (`prof-dev.sh`, `prof-dev2.sh` with nsys, `prof-arms.sh`; `prof-*.log`, `prof-arms-1.log`, `job-p.log`)
+
+Where heart360 r 0.5 spends a call on the 1/4 A30 (0.21 s): refinement 46 %, moving 36 %, aggregation 16 %. nsys over
+three calls: `k_move_warp` 33 %, `k_decide_warp` 32 %, `k_apply` 8 %, the aggregation kernels 15 %. Every sweep and
+every refinement round launched over all the level's vertices, each warp first asking whether its vertex had anything
+to do; after the first sweep or round most had not (level 0, iteration 0: rounds of 359,186, 90,965, 17,391, 2,388,
+323, 111, 88, 85 deciders; level 1's sweeps 10-20 moved 3,000-300 vertices). `k_apply` ran over all vertices too.
+
+Kept: worklists. After each sweep one pass over the flags bins the flagged vertices by row length (appends counted
+per warp); after each refinement round the round's deciders that are still free make the next round's list (that set
+only shrinks), and apply and the reset of targets run over the round's list only. The counts come back in the fetch the
+sweep or round already had. Two seeds, 1/4 A30:
+
+| | heart360 r 0.5 | heart360 r 2 | pbmc_cross r 0.5 | pbmc_cross r 2 |
+|---|---|---|---|---|
+| before | 0.209 | 0.291 | 0.038 | 0.055 |
+| worklists | 0.161 | 0.219 | 0.032 | 0.044 |
+| + P and R side by side (one 8-byte load per edge when deciding) | 0.157 | 0.215 | 0.032 | 0.044 |
+| worklists + 4 waves in both (in-kernel wave test) | 0.255 | 0.340 | 0.051 | 0.072 |
+
+Kept also: P and R side by side (2-3 % on heart360, nothing lost). The waves as first written cost 60 %: each wave
+launched over the whole list, three warps in four only to learn they were not in it; the moving part 2.4 times.
+
+Quality line again (worklists, P and R packed; one run each): no waves +15.8 (41 above, 4 below), 4 refinement waves
++18.8 (38, 6), 2 waves in both +17.1 (41, 3), 4 waves in both +18.3 (40, 2). With section 36: refinement waves are
+worth about 3 points (+18.1, +18.8); waves in moving add 0-1, inside the noise of repeats (1.4 between four repeats).
+
+## 38. GPU waves with their own lists (`job-v.sh`, `job-r.sh`; `job-v.log`, `job-r.log`)
+
+The worklists binned by row length and wave in one pass (list (bin, wave) in one buffer, stride n; the wave of a
+vertex from the seed, per sweep in moving, per level in refinement), so a wave's launches hold only its vertices.
+Two seeds, 1/4 A30:
+
+| | heart360 r 0.5 | heart360 r 2 | pbmc_cross r 0.5 | pbmc_cross r 2 |
+|---|---|---|---|---|
+| no waves | 0.157 | 0.212 | 0.031 | 0.043 |
+| 4 waves in moving | 0.168 | 0.224 | 0.035 | 0.048 |
+| 4 waves in refinement (in-kernel test) | 0.173 | 0.236 | 0.036 | 0.051 |
+| 4 waves in refinement (own lists) | **0.150** | **0.201** | 0.032 | 0.046 |
+| 2 waves in refinement (own lists) | 0.149 | 0.204 | 0.031 | 0.044 |
+| 4 waves in both (own lists in moving, in-kernel in refinement) | 0.180 | 0.247 | 0.040 | 0.056 |
+
+Refinement with waves in their own lists is cheaper than without waves on heart360 (refinement 0.063 -> 0.052 s): a
+wave's movers mostly target vertices of other waves, which stay put, so few moves are refused and redone. The rounds
+go up 2.5 times (pbmc_cross 44 -> 110 per call): each is a few launches and a fetch.
+
+Quality line (one run each): waves in both 4/4 +17.9 (40 above, 2 below); 8 refinement waves +18.6 (40, 4); 4 in
+moving with 8 in refinement +17.4 (40, 3); refinement 4 with own lists +17.6 (36, 4); refinement 2 +18.1 (40, 4).
+All refinement-wave runs so far: +17.1 to +19.9, mean about 18.2; without: +14.8 to +16.2. Moving waves: no gain.
+
+Kept: 4 refinement waves by default (`REFINE_WAVES`), no waves in moving. Still about 2 points below the CPU fast mode.
+
+The singleton rule in moving (a singleton joins another singleton only towards the smaller label) checked once more
+with the worklists and refinement waves (`job-m.log`): without it +3.4 (32 above, 10 below igraph's lowest; pbmc_T
+r 0.1 -92, pbmc_cross 0.1 -58, lung_cross 0.1 -45): singletons swap and the low resolutions collapse. Kept.
+
+Where the 2 points to the CPU fast mode go (per cell, mean of ten refinement-wave runs minus the CPU run of
+`line-1.tsv`): spread over the table, no graph or resolution carries it; the largest gaps pbmc_T r 0.1 -26 and r 0.3
+-12, pbmc_cross r 2 -18, lymph r 0.3 -10, lung_zoom r 2 -10; gains up to +19 (pbmc_T r 2). The one-at-a-time GPU runs
+of section 36 (+18.0, +18.3) sit at the same level, so it is not only simultaneity; the code paths were compared
+with the CPU's (gain, tie rule, tolerance, sweeps, iterations, theta, refinement sampling, aggregation start): no
+difference found yet besides ties (CPU: first met; GPU: smallest label).
+
+## 39. On the L40S: the rounds' fixed cost decides (`gpu-time2.sh` -> `gpu-time2-54802472.log`, `sum_time.py`)
+
+Section 34's job again with worklists, P and R packed, 4 refinement waves (`eca-gpu`) and 2 (`rw2`), rsc's engine in the
+same job; seeds 0-2, best of 3, GPU input, mean seconds:
+
+| graph | r | section 35's version | 4 waves | 2 waves | rsc |
+|---|---|---|---|---|---|
+| osp_sample | 0.5 | 0.0051 | 0.0069 | 0.0057 | 0.0071 |
+| | 2 | 0.0094 | 0.0120 | 0.0100 | 0.0104 |
+| lung_zoom | 0.5 | 0.0065 | 0.0085 | 0.0073 | 0.0074 |
+| | 2 | 0.0090 | 0.0121 | 0.0103 | 0.0103 |
+| pbmc_T | 0.5 | 0.0115 | 0.0132 | 0.0116 | 0.0107 |
+| | 2 | 0.0168 | 0.0196 | 0.0172 | 0.0161 |
+| lung_cross | 0.5 | 0.0107 | 0.0119 | 0.0112 | 0.0093 |
+| | 2 | 0.0146 | 0.0167 | 0.0152 | 0.0135 |
+| pbmc_cross | 0.5 | 0.0121 | 0.0140 | 0.0122 | 0.0108 |
+| | 2 | 0.0179 | 0.0200 | 0.0176 | 0.0160 |
+| lymph | 0.5 | 0.0187 | 0.0183 | 0.0176 | 0.0131 |
+| | 2 | 0.0252 | 0.0253 | 0.0235 | 0.0185 |
+| heart360 | 0.5 | 0.0476 | 0.0406 | 0.0394 | 0.0257 |
+| | 2 | 0.0665 | 0.0560 | 0.0544 | 0.0380 |
+
+What the 1/4 A30 showed as savings is a loss on the L40S below 100,000 cells: there the work is small and every
+sweep and round costs its launches and a wait for the host. Step times (synchronised): pbmc_cross r 0.5 0.0149 s =
+moving 0.0045 (106 sweeps), refinement 0.0075 (114 rounds, about 65 us each), aggregation 0.0025; heart360 0.0404 s =
+0.0109 / 0.0202 (152 rounds) / 0.0076. The waves multiply the rounds; 2 waves cost less than 4 on every graph.
+Decisions go by L40S / H100 numbers from here; the dev slice only for correctness and quality.
+
+Next: the sweeps of a level and the refinement rounds as loops inside one resident kernel each (grid-wide barriers,
+counters on the device), no host round trip between them.
+
+## 40. Resident kernels on the L40S and the H100 (`gpu-time3.sh` -> `gpu-time3-54804873.log` L40S, `gpu-time3-54804875.log` H100; `gaps.py`)
+
+The sweeps of a level loop inside one cooperative kernel (`k_move_level`), the refinement rounds inside another
+(`k_refine_level`): grid-wide barriers, counters in 3 sets used in turn, worklists on the device; the host waits
+once per level for the counts. Dev slice first: heart360 r 0.5 0.138 s against 0.149, pbmc_cross 0.028 against
+0.032; quality line +17.1, 36 above, 4 below (as before).
+
+Same job as section 39 (seeds 0-2, best of 3, GPU input, mean seconds), `pre` = section 39's package, `res` = resident
+kernels; 4 / 2 refinement waves; rsc with the same iterations (2 below r 1, else 3):
+
+| graph | r | L40S pre 4 | pre 2 | res 4 | res 2 | rsc | H100 pre 4 | pre 2 | res 4 | res 2 | rsc |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| osp_sample | 0.5 | 0.0069 | 0.0057 | 0.0059 | 0.0052 | 0.0070 | 0.0077 | 0.0064 | 0.0059 | 0.0052 | 0.0089 |
+| | 2 | 0.0120 | 0.0100 | 0.0089 | 0.0079 | 0.0103 | 0.0137 | 0.0121 | 0.0093 | 0.0085 | 0.0124 |
+| lung_zoom | 0.5 | 0.0085 | 0.0073 | 0.0069 | 0.0063 | 0.0073 | 0.0094 | 0.0082 | 0.0069 | 0.0063 | 0.0088 |
+| | 2 | 0.0121 | 0.0103 | 0.0097 | 0.0086 | 0.0101 | 0.0125 | 0.0114 | 0.0098 | 0.0088 | 0.0126 |
+| pbmc_T | 0.5 | 0.0132 | 0.0116 | 0.0121 | 0.0109 | 0.0107 | 0.0123 | 0.0106 | 0.0102 | 0.0090 | 0.0122 |
+| | 2 | 0.0196 | 0.0172 | 0.0183 | 0.0162 | 0.0160 | 0.0183 | 0.0157 | 0.0148 | 0.0131 | 0.0182 |
+| lung_cross | 0.5 | 0.0119 | 0.0112 | 0.0105 | 0.0097 | 0.0093 | 0.0122 | 0.0108 | 0.0094 | 0.0085 | 0.0114 |
+| | 2 | 0.0167 | 0.0152 | 0.0147 | 0.0131 | 0.0134 | 0.0164 | 0.0149 | 0.0127 | 0.0111 | 0.0155 |
+| pbmc_cross | 0.5 | 0.0140 | 0.0122 | 0.0125 | 0.0114 | 0.0107 | 0.0130 | 0.0112 | 0.0106 | 0.0093 | 0.0123 |
+| | 2 | 0.0200 | 0.0176 | 0.0179 | 0.0166 | 0.0159 | 0.0180 | 0.0155 | 0.0147 | 0.0133 | 0.0182 |
+| lymph | 0.5 | 0.0183 | 0.0176 | 0.0164 | 0.0157 | 0.0130 | 0.0166 | 0.0139 | 0.0131 | 0.0118 | 0.0143 |
+| | 2 | 0.0253 | 0.0235 | 0.0224 | 0.0215 | 0.0183 | 0.0218 | 0.0191 | 0.0175 | 0.0155 | 0.0214 |
+| heart360 | 0.5 | 0.0406 | 0.0394 | 0.0374 | 0.0374 | 0.0255 | 0.0301 | 0.0270 | 0.0266 | 0.0251 | 0.0235 |
+| | 2 | 0.0560 | 0.0544 | 0.0526 | 0.0524 | 0.0376 | 0.0391 | 0.0351 | 0.0355 | 0.0326 | 0.0363 |
+
+(rsc's own runs vary between jobs by a few percent: its H100 column here against section 39's job, e.g. osp_sample
+0.0089 / 0.0084.) Modularity of the 2-wave arm stays within the seeds' spread of rsc's on both GPUs.
+
+- H100, 2 waves: faster than rsc on 13 of 14 (heart360 r 2 0.0326 against 0.0363); heart360 r 0.5 0.0251 against 0.0235.
+- L40S, 2 waves: faster on osp_sample and lung_zoom (all 4), within 4 % on pbmc_T and lung_cross, behind on
+  pbmc_cross, lymph and heart360 (0.0374 against 0.0255). rsc is nearly as fast on the L40S as on the H100; we
+  are not.
+- Where (heart360 r 0.5, 3 calls in nsys): `k_refine_level` 55.8 ms on the L40S against 23.1 ms on the H100,
+  `k_move_level` 24.4 against 22.7. Only the refinement depends on the GPU: its Gumbel noise takes two double
+  logarithms per candidate, and the L40S runs double precision at 1/64 of single. Step times heart360 r 0.5 (verbose,
+  synchronised): L40S move 9.4 ms, refine 19.4, aggregate 7.9; H100 8.6 / 8.6 / 6.9.
+- Per launch (one H100 call of heart360 r 0.5, 27.7 ms): `k_agg_global` (rows longer than 1,024 edges, one block
+  each) 5.0 ms in 8 launches, up to 1.9 ms for one launch of 112 rows: a row is one block's atomics one after another,
+  most on the row's own slot. Small upper levels still cost 40-90 us of refinement each (rounds' barriers, 4 waves
+  need 4 idle rounds to stop). The host's labelling at the end (`canonical`) 0.7-0.9 ms.
+- 2 waves beat 4 on every graph and GPU, quality the same (section 38): 2 is the default from here.
+
+Next: Gumbel noise in single precision; long aggregate rows filled by all their members' warps at once with the
+row's own edges summed first; the host's three other waits per level gone (one wait: sweeps, rounds, communities,
+parts).
+
+## 41. One host wait per level, single-precision Gumbel noise, long aggregate rows by all members, labels on the GPU (`job-s.sh`, `job-g.sh`, `job-q.sh`, `job-cell.sh` with `t_cell.py`, `t_canon.py`)
+
+- One wait per level (`pkg-s`): the counts the host needs come back together after refinement (communities counted at
+  the end of `k_move_level`, parts by the renumbering scan); `k_refine_level` returns at once when nothing moved; the
+  worklist counts stay on the device (`cb`); aggregation launches grid-stride over device counts. Quality line +17.3,
+  38 above, 3 below. Dev slice timing unchanged (compute-bound there).
+- Gumbel noise from 23-bit uniforms in single precision, 1/theta multiplied, cut at 20 theta (noise in [-2.9, 16.7]);
+  2 refinement waves the default; rows longer than 1,024 edges in aggregation cleared one block per row, filled by
+  every member's warp at once (the row's own edges summed in registers first), compacted one block per row (`pkg-g`).
+  Quality line 3 runs: +17.3 / +16.2 / +17.3, above 36 / 41 / 40, below 4 / 4 / 3; double noise with 2 waves 2 runs:
+  +16.0 / +16.5, above 38 / 39, below 4 / 3. lung_zoom r 0.3 was below igraph's lowest by 12-20e-4 in all three
+  single-precision runs (4-5e-4 with double), so 60 seeds on the weak cells, twice each (mean, SD):
+
+| cell | single | single | double | double | igraph mean (lowest) |
+|---|---|---|---|---|---|
+| lung_zoom 0.3 | 0.90753 (0.00135) | 0.90754 (0.00140) | 0.90795 (0.00147) | 0.90775 (0.00147) | 0.90874 (0.90831) |
+| pbmc_cross 0.1 | 0.94382 (0.00122) | 0.94399 (0.00107) | 0.94345 (0.00162) | 0.94344 (0.00178) | 0.94393 (0.94373) |
+| lung_zoom 0.1 | 0.96204 (0.00059) | 0.96200 (0.00056) | 0.96214 (0.00051) | 0.96203 (0.00062) | 0.96240 (0.96221) |
+| lymph 0.3 | 0.91629 (0.00082) | 0.91659 (0.00083) | 0.91661 (0.00107) | 0.91654 (0.00092) | 0.91750 (0.91675) |
+
+  Differences within about one standard error of the difference (0.00026 at SD 0.0014, 60 seeds): the 5-seed misses were
+  the cells' two modes (pbmc_cross r 0.1: 0.944 or 0.940). Kept. The GPU's low-resolution gap to igraph (lung_zoom 0.3
+  about 1e-3) is there with either noise.
+- Labels made canonical on the GPU (`pkg-k`; size and lowest vertex per label by atomics, the labels present, a radix
+  sort of 62-bit keys, ranks): every graph, r 0.5 / 2, seeds 0-2 canonical (`t_canon.py`); quality line +18.6, 42 above,
+  2 below. Its census kernel takes 0.22 ms on the dev slice for heart360 (360,570 atomics on 17 labels).
+
+## 42. L40S / H100 after section 41; an independent review by Codex (`gpu-time4.sh` -> `gpu-time4-54835475.log` L40S, `gpu-time4-54835476.log` H100; `codex-review-1.md`; `t_review.py`, `job-v.sh`)
+
+Section 40's job with `pkg-s3` (one host wait per level, 2 waves) and `pkg-g3` (+ single-precision Gumbel noise and
+long aggregate rows by all members; labels still on the host), rsc in the same job; mean seconds:
+
+| graph | r | L40S one wait | + noise, rows | rsc | H100 one wait | + noise, rows | rsc |
+|---|---|---|---|---|---|---|---|
+| osp_sample | 0.5 | 0.0048 | 0.0040 | 0.0071 | 0.0045 | 0.0043 | 0.0083 |
+| | 2 | 0.0074 | 0.0065 | 0.0104 | 0.0073 | 0.0074 | 0.0123 |
+| lung_zoom | 0.5 | 0.0056 | 0.0051 | 0.0074 | 0.0053 | 0.0053 | 0.0087 |
+| | 2 | 0.0080 | 0.0070 | 0.0103 | 0.0072 | 0.0076 | 0.0122 |
+| pbmc_T | 0.5 | 0.0104 | 0.0084 | 0.0108 | 0.0082 | 0.0080 | 0.0119 |
+| | 2 | 0.0158 | 0.0132 | 0.0162 | 0.0122 | 0.0126 | 0.0181 |
+| lung_cross | 0.5 | 0.0090 | 0.0076 | 0.0094 | 0.0077 | 0.0077 | 0.0107 |
+| | 2 | 0.0123 | 0.0105 | 0.0136 | 0.0103 | 0.0099 | 0.0154 |
+| pbmc_cross | 0.5 | 0.0110 | 0.0090 | 0.0108 | 0.0087 | 0.0087 | 0.0121 |
+| | 2 | 0.0158 | 0.0129 | 0.0161 | 0.0122 | 0.0124 | 0.0181 |
+| lymph | 0.5 | 0.0153 | 0.0121 | 0.0131 | 0.0114 | 0.0113 | 0.0142 |
+| | 2 | 0.0210 | 0.0167 | 0.0186 | 0.0150 | 0.0151 | 0.0201 |
+| heart360 | 0.5 | 0.0369 | 0.0279 | 0.0257 | 0.0249 | 0.0231 | 0.0234 |
+| | 2 | 0.0520 | 0.0389 | 0.0378 | 0.0330 | 0.0318 | 0.0343 |
+
+- H100: faster than rsc on all 14 (heart360 r 0.5 by 1 %). L40S: on 12 of 14; heart360 4 % / 3 % behind.
+- The single-precision noise is what the L40S needed: `k_refine_level` 10.2 ms per heart360 call (18.6 before), the
+  H100 5.8 (7.7). Long aggregate rows on the H100: 2.5 ms per call in the three `k_agg_big_*` kernels against 5.0 in
+  `k_agg_global`; per launch the filling still ran on few blocks at the upper levels (`blocks(nl, 256)`: 23 blocks for
+  5,758 vertices, 273 us) and the compaction one block per row (353 us): spread over all blocks next.
+- One host wait per level: 0.0002-0.0007 s on the small graphs (osp_sample, pbmc_cross), little on heart360.
+
+**Codex's review** (gpt-6.2-astra, xhigh, read-only, 11 min; `codex-review-1.md` in the run directory). Checked one by
+one against the code; what was done:
+
+1. Block-wide decisions through a shared flag (`deciding_block` in refinement, `claim_block` in moving): with a 0 the
+   block's thread 0 could go on and write the next row's flag before a slower warp had read this one, so threads of
+   one block could work on different rows and meet different barriers. Real (latent); both now `__syncthreads_or`.
+2. Two singletons choosing each other could swap labels: 1 joins 0, then 0 (no longer alone, so the smaller-label
+   rule lets it go) moves into 1, now empty, on its old weights. Real; the commit now follows the CPU refinement's
+   protocol: alone, u leaves only by CAS 1 -> 0 (nobody joined it since), and joins b only if b still has a member
+   (size taken by atomicAdd, given back if b was empty or the gain check fails). 300 of 300 calls on the two-vertex
+   graph now give one community.
+3. A randomness so small that 1 / theta overflows (1e-310) gave 0 * inf = NaN and an out-of-range target. Real; the
+   best part then, and the draw can only return a candidate.
+4. `volatile` loads next to atomics on the same words: kept. On sm_70 and later PTX treats `ld.volatile` as a relaxed
+   load at system scope, so these are relaxed atomic reads in practice; noted, not changed.
+5. CuPy input was not checked (NaN weights gave singletons and no error; bad indices could read out of range). Real;
+   a device check with the CPU build's codes and its symmetry hash (`k_check`, `elg_check`: one warp per row, indptr
+   too); unsorted rows are sorted and summed, then checked again, as for host input.
+6. `deterministic=True` was accepted and ignored: now refused until the deterministic mode exists.
+7. All eligible parts at gain exactly 0: the CPU draws (stay or join), the GPU stayed. Aligned: the draw whenever
+   there is a part with gain >= 0, without randomness only a positive gain moves.
+8. The fixed-point scale from a parallel sum can differ from the CPU's sequential sum by one power of two in
+   constructed cases: matters only for CPU / GPU identity, left for the deterministic mode (phase 2, which takes the
+   scale from an exact number). A sum that overflows to infinity is now an error.
+9. 32-bit table sizes and loop counters: the GPU build now refuses more than 2**30 vertices or edges (about the H100's
+   memory anyway), and int64 CuPy indices are range-checked before narrowing.
+10. A failed first use of a Workspace leaked its stream and pinned memory; an error return did not wait for queued
+    work that may read the caller's arrays. Both fixed (`ready()` asks the GPU first; the error path synchronises a
+    caller's Workspace stream).
+11. Python ints wrapping in `c_int` (`n_iterations=2**32` ran once): ranges checked.
+
+Also from the review: a ring of three or more singletons choosing each other in refinement was rejected identically
+every turn of their wave (the draws were named by seed, vertex and part only); the draws now also take the round, so
+the next turn draws again. Its optimisation list: the winner's weight carried through the argmax instead of a second
+table scan (moving), short tables' candidates kept in registers between the two refinement passes, block barriers
+instead of grid barriers on tiny levels, worklists built from the newly flagged vertices instead of a scan of all,
+`nR` from the accepted moves; to measure one by one.
+
+After items 1-3, 5-7, 9-11 and the per-round draws (`pkg-v`), dev slice: the review's cases pass (`t_review.py`),
+labels canonical, quality line twice +16.8 / +15.8, above 39 / 37, below 5 / 3 (within the run-to-run spread of
+section 41).
+
+## 43. Long rows over all blocks, the winner's weight carried, label census in shared memory (`job-a.sh`, `job-b.sh`, `gpu-time5.sh` -> `gpu-time5-54838063.log` L40S, `gpu-time5-54838064.log` H100; `per_launch.py`)
+
+Three packages after section 42: `pkg-v` (the review's fixes), `pkg-a` (+ the long aggregate rows' clearing and
+compaction in chunks of 4,096 slots spread over all blocks, their filling one warp per member over all blocks, a row's
+edges into itself summed in registers first), `pkg-b` (+ moving carries the winner's weight through the argmax instead
+of a second table scan; the label census in shared memory when there are at most 4,096 labels).
+
+Dev slice: the review's cases pass for both, labels canonical; quality line `pkg-a` +17.8 / +17.6, above 37 / 39,
+below 4 / 4; `pkg-b` +16.4 / +16.1, above 38 / 38, below 5 / 3 (inside the run-to-run spread). Dev timing, heart360
+r 0.5: 0.135-0.137 s for all three; pbmc_cross 0.026 s.
+
+L40S and H100, rsc in the same job, mean seconds:
+
+| graph | r | L40S review | + long rows | + weight, census | rsc | H100 review | + long rows | + weight, census | rsc |
+|---|---|---|---|---|---|---|---|---|---|
+| osp_sample | 0.5 | 0.0041 | 0.0039 | 0.0040 | 0.0072 | 0.0044 | 0.0043 | 0.0043 | 0.0084 |
+|  | 2 | 0.0064 | 0.0063 | 0.0063 | 0.0104 | 0.0069 | 0.0069 | 0.0069 | 0.0124 |
+| lung_zoom | 0.5 | 0.0049 | 0.0049 | 0.0049 | 0.0074 | 0.0053 | 0.0053 | 0.0053 | 0.0088 |
+|  | 2 | 0.0067 | 0.0066 | 0.0066 | 0.0103 | 0.0071 | 0.0073 | 0.0071 | 0.0123 |
+| pbmc_T | 0.5 | 0.0083 | 0.0081 | 0.0081 | 0.0107 | 0.0084 | 0.0078 | 0.0080 | 0.0120 |
+|  | 2 | 0.0129 | 0.0125 | 0.0126 | 0.0162 | 0.0123 | 0.0121 | 0.0122 | 0.0182 |
+| lung_cross | 0.5 | 0.0074 | 0.0073 | 0.0072 | 0.0093 | 0.0074 | 0.0074 | 0.0072 | 0.0108 |
+|  | 2 | 0.0098 | 0.0097 | 0.0099 | 0.0136 | 0.0098 | 0.0098 | 0.0099 | 0.0155 |
+| pbmc_cross | 0.5 | 0.0088 | 0.0086 | 0.0085 | 0.0107 | 0.0087 | 0.0084 | 0.0083 | 0.0122 |
+|  | 2 | 0.0127 | 0.0126 | 0.0126 | 0.0160 | 0.0124 | 0.0121 | 0.0122 | 0.0182 |
+| lymph | 0.5 | 0.0116 | 0.0119 | 0.0116 | 0.0131 | 0.0108 | 0.0111 | 0.0110 | 0.0142 |
+|  | 2 | 0.0164 | 0.0160 | 0.0160 | 0.0186 | 0.0148 | 0.0147 | 0.0148 | 0.0203 |
+| heart360 | 0.5 | 0.0272 | 0.0267 | 0.0264 | 0.0258 | 0.0228 | 0.0228 | 0.0226 | 0.0234 |
+|  | 2 | 0.0379 | 0.0380 | 0.0379 | 0.0379 | 0.0315 | 0.0318 | 0.0319 | 0.0343 |
+
+- `pkg-b`: H100 faster than rsc on all 14 (heart360 r 0.5 0.0226 / 0.0234, r 2 0.0319 / 0.0343); L40S on 12, heart360
+  r 0.5 2 % behind (0.0264 / 0.0258), r 2 level (0.0379 / 0.0379). The three packages differ by less than the
+  seed-to-seed noise on every graph except the L40S's heart360 r 0.5 (0.0272 -> 0.0267 -> 0.0264).
+- Labels on the GPU: 0.0001 s on heart360 (was 0.0005-0.0011 on the host).
+- Kernel totals for one H100 heart360 r 0.5 call (`nsys5-heart360-0.5-54838064.sqlite`, `per_launch.py`): moving
+  8.27 ms, refinement 6.02, `k_agg_block` 2.02, `k_agg_big_out` 0.88, `k_agg_warp` 0.85, `k_agg_big_clear` 0.69,
+  `k_refine_init` 0.59, `k_agg_big_add` 0.58, the input check `k_check` 0.28 (once per call).
+- Per launch, the long-row kernels cost most where there are many long rows: at the levels with 117 and 103 long rows,
+  clearing 232 / 229 us, filling 120 / 148, compaction 275 / 278; at 23 / 19 rows 46 / 32, 94 / 78, 80 / 64. Every
+  block walked every long row to find its chunks, so the walk grew with the number of rows, not with the work.
+  `k_agg_block` 375-480 us at levels 0-1: one member at a time per block, so for a row of 20-edge members 20 of 256
+  threads were busy.
+
+## 44. Aggregation rows by member warps and (row, chunk) pairs, buffers sized before the levels, more blocks on small levels (rejected) (`job-d.sh`, `job-e.sh`, `gaps2.py`; `gpu-time6.sh` -> `gpu-time6-54839541.log` L40S)
+
+`pkg-c` after section 43:
+
+- `k_agg_block`: a block's warps take a row's members side by side (one member at a time kept 20 of 256 threads busy on
+  rows of 20-edge members).
+- Long rows: `k_agg_big_pairs` lists the (row, chunk) pairs once; the clearing and compaction kernels take pairs
+  instead of every block walking every long row.
+- The input check (`k_check`): rows grid-stride by warps, one atomic per block (0.28 ms per heart360 call on the H100
+  with one per warp on one word).
+- The buffers sized by a level's count (`bl`, cub's scratch) at their largest before the first level. `gaps2.py` on
+  section 43's H100 capture: one idle stretch of 220-280 us per heart360 call after `k_agg_init`, in the calls whose
+  seed's level 0 kept more parts than any call before (a `cudaFree` and `cudaMalloc` mid-call, which wait for the GPU);
+  `t_time.py`'s best of three hid it, a resolution search on one Workspace would pay it.
+
+Dev slice (`job-d.sh`): review cases pass, labels canonical, quality line +17.7 / +17.4, above 39 / 40, below 5 / 2;
+aggregation per heart360 r 0.5 call 0.035 -> 0.028 s, pbmc_cross 0.0067 -> 0.0054.
+
+`pkg-e` (+ the resident kernels on up to one block per vertex instead of one warp per vertex, so that the small upper
+levels' long rows, one block each, spread over more blocks: heart360's 586-vertex level ran on 74 blocks): review cases
+pass, quality line +15.5, above 36, below 2. Dev timing shows nothing (the slice has few SMs).
+
+L40S (`gpu-time6-54839541.log`), mean seconds:
+
+| graph | r | b (section 43) | c | e | rsc |
+|---|---|---|---|---|---|
+| osp_sample | 0.5 | 0.0039 | 0.0039 | 0.0041 | 0.0071 |
+|  | 2 | 0.0061 | 0.0060 | 0.0067 | 0.0103 |
+| lung_zoom | 0.5 | 0.0048 | 0.0048 | 0.0052 | 0.0073 |
+|  | 2 | 0.0066 | 0.0066 | 0.0071 | 0.0102 |
+| pbmc_T | 0.5 | 0.0081 | 0.0075 | 0.0079 | 0.0106 |
+|  | 2 | 0.0124 | 0.0122 | 0.0121 | 0.0160 |
+| lung_cross | 0.5 | 0.0072 | 0.0070 | 0.0072 | 0.0093 |
+|  | 2 | 0.0096 | 0.0093 | 0.0099 | 0.0135 |
+| pbmc_cross | 0.5 | 0.0083 | 0.0080 | 0.0084 | 0.0107 |
+|  | 2 | 0.0123 | 0.0119 | 0.0122 | 0.0159 |
+| lymph | 0.5 | 0.0114 | 0.0110 | 0.0113 | 0.0131 |
+|  | 2 | 0.0161 | 0.0153 | 0.0155 | 0.0184 |
+| heart360 | 0.5 | 0.0263 | 0.0250 | 0.0252 | 0.0255 |
+|  | 2 | 0.0376 | 0.0358 | 0.0361 | 0.0373 |
+
+- `pkg-c`: faster than rsc on all 14 on the L40S; heart360 r 0.5 0.0250 / 0.0255, r 2 0.0358 / 0.0373 (`pkg-b` 0.0263,
+  0.0376). Aggregation per heart360 call on the L40S 4.2 ms (5.7 before), `k_agg_block` 1.13 ms.
+- `pkg-e` rejected: slower on the small graphs (osp_sample r 2 0.0067 against 0.0060, lung_zoom r 0.5 0.0052 against
+  0.0048); a grid barrier over more blocks costs more than the small levels' long rows gain.
+- The L40S capture works with a temporary directory per job (two jobs sharing one left the L40S's empty in section 43).
+  Kernel totals for one heart360 r 0.5 call (`pkg-e3`, whose levels 0-3 run as `pkg-c3`'s): refinement 10.42 ms, moving 8.84, `k_agg_block` 1.13, `k_agg_warp` 1.00,
+  `k_refine_init` 0.70, `k_agg_big_add` 0.50, `k_level_init` 0.44. Per level against the H100 (section 43):
+  refinement 1814 / 955 us at level 0, 1324 / 695 at level 1, 1049 / 547 at level 2 (1.9 times), moving 2754 / 2376,
+  2909 / 2727, 1040 / 855 (1.1-1.2 times). The L40S runs doubles at 1/64 of its floats (the H100 at 1/2); a refinement
+  candidate cost about 25 double operations (the well-connectedness test and the gain in both passes, five
+  integer-to-double conversions each), a moving candidate about 5.
+
+## 45. Refinement reads each part's total and well-connectedness; few labels summed per block first (`job-f.sh`, `job-h.sh`; `gpu-time7.sh` -> `gpu-time7-54847730.log` L40S, `gpu-time7-54847734.log` H100)
+
+- `pkg-f` (after `pkg-c`): a part's total as a double, or -1 when the part is not well connected (`kw`, `part_kw`),
+  set by `k_refine_init` and, after each round's moves, for the parts that grew (in the round's keep pass, after the
+  barrier that follows the moves, so the totals are final); a decision reads one value per candidate instead of the
+  part's total and outside weight and the test (three integer-to-double conversions and two multiplications, in both
+  passes). Same expression, evaluated once per change instead of once per candidate: the same decisions.
+- `pkg-h` (+): the level's community totals and sizes (`k_level_init_few`) and the lowest new id per community
+  (`k_low_few`, for `k_agg_init`) summed per block in a shared-memory table first when the host knows there are at most
+  1,024 labels and at least 256 vertices per label (the second iteration's lower levels). Section 44's captures: at the
+  second iteration's level 0, 360,570 atomics on 18 communities took 210 us on the H100 and 293 on the L40S
+  (`k_level_init`), 124 / 183 the lowest ids (`k_agg_prep`); 3.5-4 us at the first iteration's.
+
+Dev slice: review cases pass for both, labels canonical. Quality line `pkg-f` +15.1 / +17.1, above 38 / 39, below
+1 / 3; `pkg-h` +15.6 / +17.7, above 37 / 39, below 5 / 6 (lung_zoom 0.3 -16.5 / -11.0, the rest -0.3 to -3.6). `pkg-h`
+computes the same totals, sizes and lowest ids as before (integer sums in another order), so its draws are the run's
+scheduling noise. Dev timing: refinement per heart360 r 0.5 call 0.0485 -> 0.0463 s with `pkg-f` (the A30 runs doubles
+at half speed); `pkg-h` level with `pkg-f` there.
+
+L40S and H100, rsc in the same job, mean seconds:
+
+| graph | r | L40S c | f | h | rsc | H100 c | f | h | rsc |
+|---|---|---|---|---|---|---|---|---|---|
+| osp_sample | 0.5 | 0.0037 | 0.0037 | 0.0037 | 0.0071 | 0.0041 | 0.0040 | 0.0042 | 0.0084 |
+|  | 2 | 0.0062 | 0.0061 | 0.0059 | 0.0103 | 0.0066 | 0.0067 | 0.0069 | 0.0123 |
+| lung_zoom | 0.5 | 0.0047 | 0.0047 | 0.0047 | 0.0073 | 0.0051 | 0.0053 | 0.0052 | 0.0088 |
+|  | 2 | 0.0067 | 0.0064 | 0.0064 | 0.0102 | 0.0071 | 0.0070 | 0.0071 | 0.0122 |
+| pbmc_T | 0.5 | 0.0077 | 0.0075 | 0.0072 | 0.0107 | 0.0075 | 0.0073 | 0.0072 | 0.0120 |
+|  | 2 | 0.0120 | 0.0116 | 0.0114 | 0.0160 | 0.0114 | 0.0114 | 0.0115 | 0.0182 |
+| lung_cross | 0.5 | 0.0069 | 0.0069 | 0.0068 | 0.0093 | 0.0070 | 0.0069 | 0.0070 | 0.0108 |
+|  | 2 | 0.0094 | 0.0090 | 0.0089 | 0.0134 | 0.0092 | 0.0093 | 0.0094 | 0.0156 |
+| pbmc_cross | 0.5 | 0.0084 | 0.0077 | 0.0075 | 0.0107 | 0.0079 | 0.0077 | 0.0078 | 0.0122 |
+|  | 2 | 0.0119 | 0.0114 | 0.0114 | 0.0159 | 0.0112 | 0.0113 | 0.0114 | 0.0183 |
+| lymph | 0.5 | 0.0112 | 0.0106 | 0.0105 | 0.0131 | 0.0101 | 0.0102 | 0.0103 | 0.0143 |
+|  | 2 | 0.0151 | 0.0145 | 0.0143 | 0.0184 | 0.0137 | 0.0137 | 0.0136 | 0.0204 |
+| heart360 | 0.5 | 0.0251 | 0.0235 | 0.0231 | 0.0258 | 0.0203 | 0.0205 | 0.0200 | 0.0236 |
+|  | 2 | 0.0364 | 0.0335 | 0.0327 | 0.0381 | 0.0285 | 0.0290 | 0.0278 | 0.0345 |
+
+- `pkg-h`: faster than rsc on all 14 on both GPUs. heart360: L40S r 0.5 0.0231 / 0.0258, r 2 0.0327 / 0.0381; H100
+  0.0200 / 0.0236, 0.0278 / 0.0345. The smaller graphs 1.25-1.9 times faster than rsc on the L40S, 1.4-2.0 on the H100.
+- `pkg-f` is the L40S's step: heart360 0.0251 -> 0.0235 (r 0.5), 0.0364 -> 0.0335 (r 2); refinement kernels per
+  heart360 r 0.5 call 10.42 -> 8.35 ms (`pkg-h3`'s capture; moving 8.50). On the H100 level with `pkg-c` (5.71 ms of
+  refinement against 6.02 in section 43).
+- `pkg-h` takes another 2-4 % off heart360 on both GPUs (L40S 0.0235 -> 0.0231, 0.0335 -> 0.0327; H100 0.0205 ->
+  0.0200, 0.0290 -> 0.0278); `k_level_init` and `k_agg_prep` drop out of the kernel totals' top 11.
+- Modularity: at r 2 rsc's is higher on every graph by 0.0003-0.0025 (heart360 0.7618 / 0.7633), as against the CPU
+  build in section 34 (0.7616 / 0.7633): the GPU fast mode is at the CPU build's level, the quality line's target;
+  at r 0.5 level or above rsc's (heart360 0.8789 / 0.8735, pbmc_T 0.8126 / 0.8088).
+- H100 heart360 r 0.5 kernel totals now: moving 8.39 ms, refinement 5.71, `k_agg_block` 1.34, `k_agg_warp` 0.85,
+  `k_refine_init` 0.78, `k_agg_big_add` 0.60.
+
+## 46. A colouring the CPU and the GPU can both compute (`col_exp.py` -> `col-exp-1.log`)
+
+The deterministic mode moves colour class by colour class. For GPU labels equal to the CPU's, both builds need the same
+colouring. Compared on the seven graphs and on one aggregate-like graph per graph (the graph summed over a
+high-resolution partition, up to n / 4 parts), each method depending on the graph and a hash of the vertex only:
+
+| method | input graphs: colours | rounds | aggregate-like: colours | rounds |
+|---|---|---|---|---|
+| greedy in vertex order (the CPU build's), as parallel rounds: a vertex once all its lower neighbours are coloured | 15-19 | 79-167 (its longest chain) | 25-87 | 92-651 |
+| Jones-Plassmann (hash priorities) | 15-19 | 52-86 | 26-94 | 90-599 |
+| speculation (propose, keep unless a higher-hash neighbour proposed the same) | 15-17 | 15-17 | 24-95 | 24-95 |
+| speculation avoiding last round's higher-hash proposals | 15-18 | 16-19 | 26-95 | 26-96 |
+
+Speculation needs the fewest rounds (one per colour) but visits every edge 8-9 times on the input graphs and 13-44 times
+on the aggregate-like ones. Kept: the CPU's greedy colouring in vertex order, unchanged (so the CPU deterministic mode's
+colouring stays as it is); the GPU computes the same colouring without rounds: each warp takes vertices in a fixed
+order and waits for its lower neighbours' colours (`k_colour`, section 48).
+
+## 47. The CPU deterministic mode the GPU can follow (`edits/det2_cpu.py`; `t_det2.py`; `t_line.py` ARMS=det -> `line-det-d2.log`, `line-det-h.log`)
+
+Changes, all in the deterministic mode only (the fast mode is as before):
+
+1. Fixed-point scale from nnz times the largest weight (exact) instead of 2m summed in floating point (the GPU sums
+   in another order: near a power of two its last bit could change the scale).
+2. Local moving: ties to the smaller community id instead of the first met (the GPU's rows list their neighbours
+   in another order); no serial path below `serial_below` (always colour by colour).
+3. Refinement: the GPU's (sections 36-41) instead of one community per thread in a random order of its vertices:
+   rounds, round t letting one of 2 waves of vertices decide on the state before the round; Gumbel-max choice
+   (noise from (key, round, vertex, part)); a pair choosing each other: the larger joins the smaller; a move counts
+   only if its target stays; at most 32 turns per wave, stop after 2 rounds without a move.
+4. Our own float logarithm (`log_det`: s = f / (2 + f), series to s^9, e ln 2 in two parts) for the Gumbel noise, the
+   same operations on the GPU (`__fadd_rn` etc.).
+
+Labels at 1, 2, 4, 8 and 16 threads identical on osp_sample, lung_zoom, pbmc_cross x r 0.5, 2, 10 x seeds 0, 1.
+Quality line (six graphs x r 0.1-10 x seeds 0-4, 4 threads), against the previous deterministic mode (`pkg-h`'s
+build):
+
+| | vs igraph's mean | above igraph's mean | below igraph's lowest |
+|---|---|---|---|
+| new | +18.4e-4 | 41/48 | 2: lung_zoom 0.3 -12.0, lymph 0.3 -0.6 |
+| previous | +18.1e-4 | 40/48 | 2: lung_zoom 0.1 -0.2, lung_zoom 0.3 -14.4 |
+
+Per cell the new mode's mean differs from the previous one's by -7.2 to +12.0 (1e-4), seed noise. Time for the whole
+line 94.2 s against 94.0 s on the session node (loaded by other jobs: a clean timing is still to do).
+
+## 48. The GPU deterministic mode (`edits/det2_gpu.py`; `t_det_gpu.py`, `vcmp.sh`; `gpu-det1.sh` -> `gpu-det1-54873811.log` L40S)
+
+The CPU deterministic mode of section 47, step by step on the GPU:
+
+- **Scale:** the largest weight by an integer `atomicMax` on its bits (`k_maxw`), times nnz on the host.
+- **Colouring** (`k_colour`, cooperative launch): warp w colours vertices w, w + W, w + 2W, ... in turn, each
+  waiting (spinning, `__nanosleep`) until its lower neighbours have their colours, then taking the smallest colour
+  none of them has (a bit set of 1024 colours per warp, more windows if needed). With every warp resident, the
+  lowest vertex not yet coloured can always go on. This is the CPU's greedy colouring in vertex order exactly. The
+  classes are ranked by `mix(key ^ c)` (`k_class_rank`, O(ncol^2); a greedy colouring with k classes has an edge
+  between every two classes, so k(k - 1) / 2 <= m / 2). The vertices are then sorted by (class, row-length bin), and
+  the offsets of each class and bin are filled.
+- **Local moving** (`k_move_det`, cooperative): for each class in order, the flagged vertices decide on the state
+  before the class (`decide_move`: the fast mode's `best_of`, ties to the smaller id), grid barrier, then all move
+  (integer atomics on the totals) and flag their neighbours outside the new community, barrier. A class without
+  flagged vertices is skipped (`cflag`: written only while classes move, so every block reads the same).
+- **Refinement:** the fast mode's kernel with 2 waves; the Gumbel noise from `log_det` (the CPU's operations with
+  `__fadd_rn` etc.). The fast mode now uses `log_det` too.
+
+First run on the L40S (pbmc_cross, r 0.5, seed 0, per level): the colours, sweeps, communities, refinement rounds and
+parts are the CPU's on all 15 levels of both iterations. Labels: osp_sample, lung_zoom and pbmc_cross x r 0.5, 2 and 10
+x seeds 0 and 1 give the CPU's labels in all 18 cases, and the same labels when called again. Time per call
+(including the input check): pbmc_cross r 0.5 0.031 s, r 2 0.041 s, r 10 0.062 s. On 4 CPU threads of the same node
+the CPU deterministic mode takes 0.130, 0.18 and 0.20 s. Section 45's fast mode took 0.0075 s for r 0.5.
+
+Other GPUs (`gpu-det2.sh` MODE=check: all seven graphs x r 0.5, 2 and 10 x seeds 0 and 1, against the CPU
+deterministic mode on 4 threads of the same node): RTX 2080 Ti (sm_75, `gpu-det2-54875708.log`) and RTX 3090 (sm_86,
+`gpu-det2-54875711.log`) both give the CPU's labels in 42 of 42 cases, and the same labels when called again. Time per
+call on the 3090 node (AMD EPYC 7502P), r 0.5 / 2 / 10, seed 0:
+
+| graph | GPU deterministic | CPU deterministic, 4 threads |
+|---|---|---|
+| heart360 | 0.099 / 0.121 / 0.186 s | 1.135 / 1.493 / 1.663 s |
+| lymph | 0.046 / 0.055 / 0.064 s | 0.316 / 0.407 / 0.425 s |
+| pbmc_cross | 0.038 / 0.056 / 0.075 s | 0.176 / 0.239 / 0.268 s |
+
+On the 2080 Ti heart360 takes 0.129 / 0.170 / 0.272 s. The first call in a process includes starting CUDA (1.1-1.5 s).
+
+L40S (`gpu-det2.sh` MODE=full -> `gpu-det2-54875701.log`; node CPU Intel Xeon Gold 6426Y): the CPU's labels in 42 of
+42 cases. Median of seeds 0-2 per call, the whole call with CuPy input:
+
+| graph, r | GPU fast | GPU deterministic | ELG_DET_V 64 / 256 / 1024 | CPU deterministic 16 threads: section 47 / previous |
+|---|---|---|---|---|
+| osp_sample, 0.5 | 0.0037 | 0.0113 | | 0.0194 / 0.0187 |
+| osp_sample, 2 | 0.0061 | 0.0234 | | 0.0303 / 0.0270 |
+| lung_zoom, 0.5 | 0.0047 | 0.0146 | | 0.0301 / 0.0266 |
+| lung_zoom, 2 | 0.0064 | 0.0186 | | 0.0385 / 0.0325 |
+| pbmc_T, 0.5 | 0.0072 | 0.0263 | | 0.0912 / 0.0947 |
+| pbmc_T, 2 | 0.0115 | 0.0460 | | 0.1413 / 0.1376 |
+| lung_cross, 0.5 | 0.0070 | 0.0190 | | 0.0658 / 0.0638 |
+| lung_cross, 2 | 0.0090 | 0.0241 | | 0.0842 / 0.0805 |
+| pbmc_cross, 0.5 | 0.0077 | 0.0282 | 0.0268 / 0.0268 / 0.0375 | 0.0996 / 0.1049 |
+| pbmc_cross, 2 | 0.0114 | 0.0409 | 0.0388 / 0.0394 / 0.0567 | 0.1393 / 0.1351 |
+| lymph, 0.5 | 0.0106 | 0.0365 | | 0.1461 / 0.1496 |
+| lymph, 2 | 0.0145 | 0.0436 | | 0.1914 / 0.1890 |
+| heart360, 0.5 | 0.0231 | 0.0628 | 0.0615 / 0.0615 / 0.0729 | 0.4440 / 0.5459 |
+| heart360, 2 | 0.0332 | 0.0860 | 0.0835 / 0.0837 / 0.1009 | 0.5971 / 0.6314 |
+
+The GPU deterministic mode takes 2.6-4.0 times the fast mode's time. Fewer blocks per level (`ELG_DET_V`: at most one
+block per V vertices) gain 2-5 % at 64 or 256 and lose at 1024. The CPU deterministic mode of section 47 on 16
+threads against the previous one: heart360 19 % faster at r 0.5 and 5 % at r 2 (refinement in rounds instead of one
+community per thread), the four middle graphs within -5 to +5 %, osp_sample and lung_zoom 4-18 % slower (3-6 ms: the
+previous mode moved graphs under 2,048 vertices one vertex at a time, faster on the small aggregate levels).
+
+Where the deterministic mode's time goes (`gpu-det3.sh` -> `gpu-det3-54876375.log`, L40S, `pkg-d4`):
+
+- **Per level** (`ECA_LEIDEN_VERBOSE=1`, r 0.5, seed 0): pbmc_cross's call (0.029 s) spends 0.021 s moving, 0.003 s
+  colouring, 0.0033 s refining and 0.0014 s aggregating. Moving costs 7-9 us per colour class and sweep on the small
+  aggregate levels (946 vertices, 74 colours, 3 sweeps: 1.6 ms) and 17-26 us on the large ones; iteration 0's level 1
+  (21,506 vertices, 27 colours, 20 sweeps: the aggregate levels' limit) alone takes 0.0095 s. heart360 (0.063 s):
+  0.049 s moving and colouring, 0.0097 s refining, 0.0041 s aggregating.
+- **Kernels** (nsys, heart360 r 0.5): `k_move_det` 44.2 ms, `k_refine_level` 8.4 ms, `k_colour` 7.9 ms (most of it
+  on the aggregate levels with 60-132 colours: 1.3-1.9 ms each), aggregation about 3 ms, of 65.9 ms of kernels.
+- **One block for small sweeps (`ELG_DET_SMALL`, rejected).** A sweep after one that moved fewer than S vertices ran
+  on block 0 alone (block barriers instead of grid barriers). Same labels, but 2.5-10 times slower (median, seeds
+  0-2):
+
+| graph, r | S 0 | 256 | 1024 | 4096 | 1024 and ELG_DET_V 256 |
+|---|---|---|---|---|---|
+| pbmc_cross, 0.5 | 0.0288 | 0.0732 | 0.0992 | 0.1532 | 0.0876 |
+| pbmc_cross, 2 | 0.0418 | 0.1111 | 0.1492 | 0.2240 | 0.1364 |
+| lymph, 0.5 | 0.0369 | 0.1059 | 0.1571 | 0.1989 | 0.1473 |
+| lymph, 2 | 0.0441 | 0.1284 | 0.1961 | 0.2567 | 0.1832 |
+| heart360, 0.5 | 0.0632 | 0.1485 | 0.2656 | 0.4249 | 0.2480 |
+| heart360, 2 | 0.0862 | 0.1935 | 0.4535 | 0.6994 | 0.4404 |
+
+  A few moved vertices still flag many neighbours, and the one block has to look at every vertex of the level for
+  its flag (iteration 1's level 0 went from 0.0009 to 0.0116 s on pbmc_cross). Removed.
+
+## 49. The GPU deterministic mode with one grid barrier per colour class (`edits/fuse_gpu.py`; `gpu-det5.sh` -> `gpu-det5-54878465.log` L40S, `line-gdet-54878465.tsv`)
+
+Section 48's kernel waits twice per colour class: after all its vertices have decided, and after all have moved. Now a
+vertex moves as soon as it has decided, and the class's other vertices still read the totals as they were before the
+class: the totals are kept twice; a class reads one copy and moves its vertices' weights in the other; the next class
+reads that one and adds the previous class's moves (kept per vertex: new and old community) to the first copy while
+moving its own vertices there; at the end of a sweep the last class's moves go into the copy it read, so the copies are
+equal between sweeps. Class flags become sweep stamps (a moving vertex stamps a neighbour's class with this sweep if
+that class comes later in it, else with the next; a class runs in sweep s if its stamp is >= s), so no block clears a
+flag another may still read. The one-block path of section 48 (`ELG_DET_SMALL`) is removed. Every decision reads the
+same state as before: the labels do not change.
+
+- Labels: the CPU's in 42 of 42 cases (seven graphs x r 0.5, 2, 10 x seeds 0, 1) and in all 240 cases of the quality
+  line (six graphs x r 0.1-10 x seeds 0-4, `t_line.py` with ARMS="gpu det gdet"). The quality line of the GPU fast
+  mode with the `log_det` noise: +18.5e-4 against igraph's mean, above it in 41 of 48 cells, below igraph's lowest
+  seed in 1 (lung_zoom 0.1 -3.7); section 45's was +18.1e-4, 40, 4.
+- Time (L40S, median of seeds 0-2): 3-6 % less than section 48's on every graph; `k_move_det` on heart360 r 0.5
+  40.3 ms against 44.2 ms (nsys). Halving the barriers saves little: a colour class takes as long as its slowest
+  vertex's chain of dependent reads (its row, its neighbours' communities, the candidates' totals), 15 us on average
+  over heart360's roughly 2,600 class turns.
+- At most one block per 64 vertices (`ELG_DET_V`) saves another 2-6 % (256: the same); 64 is now the default:
+
+| graph, r | section 48 | one barrier | + 64 vertices per block | 256 | GPU fast |
+|---|---|---|---|---|---|
+| osp_sample, 0.5 | 0.0113 | 0.0110 | | | 0.0037 |
+| osp_sample, 2 | 0.0234 | 0.0228 | | | 0.0061 |
+| lung_zoom, 0.5 | 0.0146 | 0.0138 | | | 0.0047 |
+| lung_zoom, 2 | 0.0186 | 0.0176 | | | 0.0064 |
+| pbmc_T, 0.5 | 0.0263 | 0.0248 | | | 0.0072 |
+| pbmc_T, 2 | 0.0460 | 0.0431 | | | 0.0115 |
+| lung_cross, 0.5 | 0.0190 | 0.0179 | | | 0.0070 |
+| lung_cross, 2 | 0.0241 | 0.0229 | | | 0.0090 |
+| pbmc_cross, 0.5 | 0.0282 | 0.0269 | 0.0254 | 0.0254 | 0.0077 |
+| pbmc_cross, 2 | 0.0409 | 0.0394 | 0.0371 | 0.0378 | 0.0114 |
+| lymph, 0.5 | 0.0365 | 0.0346 | 0.0324 | 0.0316 | 0.0106 |
+| lymph, 2 | 0.0436 | 0.0417 | 0.0399 | 0.0393 | 0.0145 |
+| heart360, 0.5 | 0.0628 | 0.0596 | 0.0583 | 0.0581 | 0.0231 |
+| heart360, 2 | 0.0860 | 0.0815 | 0.0791 | 0.0794 | 0.0332 |
+
+The deterministic mode stays 2.4-3.6 times slower than the fast mode and, on heart360, 2.3 times slower than rsc's
+engine (section 45: 0.0258 s at r 0.5).
+
+## 50. Hash buckets instead of colour classes (rejected; `edits/bucket_cpu.py` -> `pkg-s1`, `line-bucket.sh` -> `line-bucket-{4,8,16}.tsv`; `edits/bucket_gpu.py` -> `pkg-b1`, not run)
+
+The plan's other way of moving deterministically without the colouring: each level's vertices in B buckets by a hash
+of (seed, level, vertex), the buckets in turn, a bucket's flagged vertices deciding on the state before it and moving
+together. No colouring, and B turns per sweep instead of 16-132 colours. Neighbours in one bucket move at the same
+time; a mover flags its neighbours of its own bucket whatever their community (theirs may be changing at that moment:
+reading it made the labels depend on the threads), and they are revisited in the next sweep. CPU only (4 threads; labels
+at 1 and 4 threads identical), the quality line against the colouring (section 47's `line-det-d2.tsv`):
+
+| | vs igraph's mean | above igraph's mean | below igraph's lowest | per cell against the colouring: mean / lowest |
+|---|---|---|---|---|
+| colouring | +18.4e-4 | 41/48 | 2 | |
+| 4 buckets | -1.7e-4 | 39/48 | 2: pbmc_T 10 -894.9, lung_zoom 0.3 -4.6 | -20.1 / -921.7 |
+| 8 buckets | +16.5e-4 | 37/48 | 3: osp_sample 0.3 -4.3, lung_zoom 0.3 -1.4, lymph 0.3 -0.8 | -1.9 / -70.8 |
+| 16 buckets | +18.2e-4 | 38/48 | 4: osp_sample 0.1 -5.8, lung_zoom 0.1 -2.6, lung_zoom 0.3 -6.9, pbmc_cross 0.1 -4.5 | -0.2 / -21.4 |
+
+With 4 buckets two of pbmc_T's five seeds at r 10 collapse (17 and 30 communities, modularity 0.095 and 0.290,
+against 283-286 and 0.423 for the colouring): neighbours moving together pile into the same communities, as the GPU
+fast mode's first version did before its commit-time check (section 35). 8 and 16 buckets did not collapse here, but
+the cause is the same and nothing rules it out; the colouring rules it out (no two neighbours ever move together).
+Kept: the colouring.
+
+## 51. Release 0.2.0: the final checks (`pkg-r1`; `gpu-final.sh` -> `gpu-final-54880659.log` V100, `-54880660` RTX 2080 Ti, `-54880661` RTX 3090, `-54880657` L40S; `wheel-gpu.sh` -> `wheel-gpu-54881457.log`; `t_fastcmp.py`; `speed6.sh` -> `speed6-54880725.log`)
+
+The release candidate is the working tree: the CPU core, the GPU library for compute capability 7.0-9.0 with PTX, and
+section 49's kernels with 64 vertices per block.
+
+- **Tests:** 14 passed without a GPU, the GPU tests skipped. On a V100 24 passed, before the CuPy-input test was
+  added; on the RTX 2080 Ti, RTX 3090 and L40S 26 passed.
+- **Deterministic labels against the CPU's** (`t_det_gpu.py`: seven graphs x r 0.5, 2, 10 x seeds 0, 1): identical
+  in 42 of 42 cases on each of the four GPUs (sm_70, sm_75, sm_86, sm_89), and the same when repeated. The H100
+  (sm_90) was not checked: its job had not started after two hours in the queue, and the owner released without it.
+- **Review cases and canonical labels:** `t_review.py` and `t_canon.py` pass on all four. A CuPy matrix with unsorted
+  rows gives the deterministic labels of the sorted host matrix; this check was added during these runs and ran on
+  the RTX 2080 Ti.
+- **Fast mode on the CPU:** on one thread the labels are identical to 0.1.0's release wheel in 18 of 18 cases
+  (osp_sample, lung_zoom, pbmc_cross x r 0.5, 2, 10 x seeds 0, 1). The fast-mode quality tables of 0.1.0 still
+  hold.
+- **`bench/isa_check.py`:** no function outside the newer CPU builds' cores uses instructions beyond baseline x86-64.
+- **Wheels:** built with `tools/build-wheels.sh` from a throwaway copy of the tree, committed only there. The general
+  wheels took 4 min 52 s, the image wheel 2 min 50 s; each holds `libeca_leiden_gpu.so` (8,987,392 bytes).
+  - New venv (manylinux image, cp312, numpy 2.5.5 and scipy 1.18.1 from PyPI): 12 passed and 14 skipped without a GPU
+    (2 of them need igraph). On a V100: 22 passed, 4 skipped (igraph, CuPy).
+  - The wheel's files in the science image, which has CuPy: `test_gpu.py` 12 passed, and the deterministic labels on
+    the seven graphs match the CPU's.
+  - The image wheel in the science image: 14 passed, 12 skipped (no GPU).
+
+**GPU speed** (L40S, `gpu-final.sh` MODE=full; the README's table):
+
+- **Fast mode:** 52-89 % of rapids-singlecell #837's time, 4-10 % of cuGraph's, and 1/2.1 to 1/11.1 of the CPU fast
+  mode's on 16 threads.
+- **Fast-mode modularity** (mean of three seeds): above rapids-singlecell's in 4 of the 14 rows, by up to 0.0057, and
+  below it in 10 by 0.0005-0.0036, including every r 2 row. Above cuGraph's in 13, by up to 0.035.
+- **Deterministic mode:** 2.3-3.6 times the fast mode's time, 1.5-2.5 times rapids-singlecell's, and 1/1.4 to 1/7.4
+  of the CPU deterministic mode's on 16 threads.
+
+**CPU speed** (`speed6.sh`: 16 CPUs of a Xeon 5118 node, the README's table): the node was shared with other jobs.
+Against section 31's job:
+
+- igraph was 13-30 % slower and scanpy 6-25 %.
+- On one thread, the fast mode was 1-46 % slower and the build before the modes 8-20 %.
+- On four threads, the fast mode was -5 to +56 %, the build before the modes 0-37 % and GVE 42-52 %.
+- On 16 threads the fast mode was within +0 to +14 %.
+
+Ratios within the job hold, so the table stands, marked as from a shared node. A second job on a whole node
+(`speed7.sh`: all 24 CPUs, the same 12 + 4 CPUs as section 31 by `taskset`) had not run by the release.
+
+The deterministic mode against the build before the modes (9e779b9, same job), on the five large graphs:
+
+| | 16 threads | one thread |
+|---|---|---|
+| 0.2.0 | 0.58-1.06 | 0.78-0.89 |
+| 0.1.0 (section 31) | 0.82-1.05 | 0.69-0.77 |
+
+The refinement's rounds over all vertices scale with the threads, where one community per thread did not. On one
+thread they cost 10-15 % more.

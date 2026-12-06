@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-leiden"
-version = "0.1.0"
-description = "Leiden clustering (modularity with a resolution parameter) in multithreaded C++, with a deterministic mode: the same labels for a seed on any number of threads and any CPU"
+version = "0.2.0"
+description = "Leiden clustering (modularity with a resolution parameter) in multithreaded C++ and on NVIDIA GPUs, with a deterministic mode: the same labels for a seed on any number of threads, any CPU and any GPU"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "BSD-3-Clause"
@@ -20,6 +20,9 @@ test = ["pytest"]
 
 [tool.setuptools]
 packages = ["eca_leiden"]
+
+[tool.setuptools.package-data]
+eca_leiden = ["libeca_leiden_gpu.so"]  # tools/build-gpu.sh; wheels without it have no GPU part
 
 [tool.setuptools.exclude-package-data]
 "*" = ["*.cpp"]

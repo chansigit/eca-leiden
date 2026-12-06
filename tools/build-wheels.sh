@@ -4,21 +4,26 @@
 # general  Linux x86-64 wheels for CPython 3.9 to 3.13, built in quay.io/pypa/manylinux_2_28_x86_64 (glibc 2.28 or
 #          newer), version as in pyproject.toml: what `pip install` takes from a release.
 # image    one CPython 3.12 wheel for ECA-RSI's compute image, built in python:3.12-trixie as eca-harmony's is; the
-#          version gets the commit (0.1.0+g1234567) so the wheel names its source.
+#          version gets the commit (0.2.0+g1234567) so the wheel names its source.
 # auditwheel puts libgomp into each wheel. setup.py compiles the C++ core for all six CPU families whatever the build
-# machine, so any x86-64 machine can build. Images: MANYLINUX_IMG and TRIXIE_IMG (.sif files; pulled when missing).
-# The build dependencies come from PyPI. The export stays in $TMPDIR (printed).
+# machine, so any x86-64 machine can build. The GPU part (eca_leiden/libeca_leiden_gpu.so, tools/build-gpu.sh) is
+# built once, first, in the manylinux image by the CUDA 12 toolkit at CUDA_HOME on this machine (bound into the
+# image), and goes into every wheel of both kinds. Images: MANYLINUX_IMG and TRIXIE_IMG (.sif files; pulled when
+# missing). The build dependencies come from PyPI. The export stays in $TMPDIR (printed).
 set -euo pipefail
 KIND=${1:?general or image}; REF=${2:-HEAD}
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:?OUT=<dir for the wheels>}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
+CUDA_HOME=${CUDA_HOME:?CUDA_HOME=<a CUDA 12 toolkit> for the GPU part}
 SHA=$(git -C "$SRC" rev-parse --verify "$REF^{commit}")
 T=$(mktemp -d "${TMPDIR:-/tmp}/eca-leiden-wheels.XXXXXX"); echo "building $KIND wheels of $SHA in $T"
 git -C "$SRC" archive --prefix=src/ "$SHA" | tar x -C "$T"
+MIMG=${MANYLINUX_IMG:-$T/manylinux_2_28_x86_64.sif}
+[ -f "$MIMG" ] || apptainer pull "$MIMG" docker://quay.io/pypa/manylinux_2_28_x86_64
+apptainer exec --cleanenv --bind "$T,$CUDA_HOME" --pwd "$T" --env "CUDA_HOME=$CUDA_HOME" "$MIMG" sh src/tools/build-gpu.sh
 case $KIND in
   general)
-    IMG=${MANYLINUX_IMG:-$T/manylinux_2_28_x86_64.sif}
-    [ -f "$IMG" ] || apptainer pull "$IMG" docker://quay.io/pypa/manylinux_2_28_x86_64
+    IMG=$MIMG
     SCRIPT='gcc --version | head -1
       for py in cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313; do
         /opt/python/$py/bin/python -m pip wheel -q --no-deps -w dist ./src

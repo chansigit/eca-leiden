@@ -16,9 +16,11 @@
 //      together); the colour classes' order comes from the seed;
 //   2. every vertex of a colour first decides on the state before the colour, then all of them move;
 //   3. integer weights (above): the totals do not depend on which thread adds first;
-//   4. random numbers are computed from (seed, iteration, level, vertex or community), not drawn in turn; the
-//      refinement of one community runs on one thread with its own sequence;
-//   5. no libm call decides anything: exp is ours (exp_neg), and no FMA contraction (-ffp-contract=off).
+//   4. random numbers are computed from (seed, iteration, level, round, vertex, part), not drawn in turn; the
+//      refinement goes in rounds, each deciding on the state before it (refine_waves);
+//   5. no libm call decides anything: log is ours (log_det), and no FMA contraction (-ffp-contract=off);
+//   6. ties go to the smaller id, and the fixed-point scale comes from an exact bound (nnz times the largest weight).
+// The GPU build's deterministic mode does the same steps, so both give the same labels.
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -142,6 +144,12 @@ constexpr int UPPER_SWEEPS = 20;
 constexpr i64 PF = 8;
 constexpr size_t PFR = 8;
 constexpr i64 SMALL_SWEEP = 1024;  // fewer vertices to revisit than this: the sweep runs on one thread
+// Deterministic refinement (refine_waves), as the GPU build: rounds take turns between REFINE_WAVES random halves of
+// the vertices, at most REFINE_ROUNDS turns each; a choice GUMBEL_CUT theta below the best never wins (Gumbel noise
+// from 23-bit uniforms lies in [-2.9, 16.7])
+constexpr int REFINE_WAVES = 2;
+constexpr int REFINE_ROUNDS = 32;
+constexpr double GUMBEL_CUT = 20.0;
 
 struct Seq {  // splitmix64 sequence: one per community being refined (per vertex in the fast mode)
     u64 s;
@@ -201,6 +209,37 @@ inline void exp_neg_batch(double* y, i32 m) {
     }
 #endif
     for (; i < m; ++i) y[i] = exp_neg(y[i]);
+}
+
+// log x for a positive normal float in program-order float arithmetic: the GPU build does the same operations
+// (__fadd_rn, __fmul_rn, __fdiv_rn), so both get the same bits (libm's and CUDA's logf may differ in the last one).
+// x = 2^e m, m in [sqrt(1/2), sqrt(2)); with f = m - 1 and s = f / (2 + f), log m = 2 atanh s = 2s (1 + s^2/3 + ...)
+// to s^9 (|s| < 0.172: the next term is 2e-9 of the sum); e ln 2 in two parts, the first exact.
+inline float log_det(float x) {
+    std::uint32_t b;
+    std::memcpy(&b, &x, sizeof b);
+    int e = (int)(b >> 23) - 127;
+    b = (b & 0x7fffffu) | 0x3f800000u;  // m in [1, 2)
+    if (b >= 0x3fb504f3u) {             // m >= sqrt(2): m / 2
+        b -= 0x00800000u;
+        ++e;
+    }
+    float m;
+    std::memcpy(&m, &b, sizeof m);
+    const float f = m - 1.0f;
+    const float s = f / (2.0f + f);
+    const float s2 = s * s;
+    const float r = s2 * (0.6666666666666666f + s2 * (0.4f + s2 * (0.2857142857142857f + s2 * 0.2222222222222222f)));
+    const float lm = (s + s) + s * r;
+    const float fe = (float)e;
+    return fe * 0.693145751953125f + (fe * 1.42860677e-06f + lm);
+}
+// Gumbel noise for vertex u and choice r under key (refine_waves): a 23-bit uniform in (0, 1), exact, then
+// -log(-log U)
+inline float gumbel(u64 key, i32 u, i32 r) {
+    const u64 x = mix(key ^ mix((u64)(std::uint32_t)u ^ ((u64)(std::uint32_t)r << 32)));
+    const float U = ((float)(std::uint32_t)(x >> 41) + 0.5f) * 0x1.0p-23f;
+    return -log_det(-log_det(U));
 }
 
 double now() {
@@ -528,9 +567,10 @@ i32 colour(const G<W> g, u64 key, std::vector<i32>& col, std::vector<i32>& order
 
 // ---- local moving --------------------------------------------------------------------------------------------------
 // Best community for u: gain = w(u,c) - w(u,d-u) - gf k_u (K_c - K_d + k_u), fixed-point units (gf = resolution/2m);
-// the first one met wins a tie; d itself (gain 0) unless some gain is > 0. Racy: other threads move at the same time
-// (fast mode), so their labels and totals are read atomically.
-template <bool Racy, class W>
+// d itself (gain 0) unless some gain is > 0; a tie: the first one met, Tie (deterministic mode): the smaller id (the
+// order of a row's edges decides nothing). Racy: other threads move at the same time (fast mode), so their labels
+// and totals are read atomically.
+template <bool Racy, bool Tie, class W>
 inline i32 best(const G<W> g, i32 u, const i32* com, const i64* K, const i64* kf, double gf, Scratch& s,
                 double& gain) {
     const i32 d = com[u];  // written by u's own moves only
@@ -547,7 +587,7 @@ inline i32 best(const G<W> g, i32 u, const i32* com, const i64* K, const i64* kf
         const i32 c = s.cand[i];
         const i64 Kc = c == d ? Kd + kf[u] : Racy ? ld(K[c]) : K[c];
         const double x = (double)(s.cw[i] - wd) - gk * (double)(Kc - Kd);
-        const bool more = x > bg;
+        const bool more = x > bg || (Tie && x == bg && x > 0 && c < b);
         bg = more ? x : bg;
         b = more ? c : b;
     }
@@ -556,8 +596,9 @@ inline i32 best(const G<W> g, i32 u, const i32* com, const i64* K, const i64* kf
     return b;
 }
 
-// Deterministic mode. Sweeps until a sweep gains no more than tol (fixed point) or L sweeps. Serial (graphs below
-// Params::serial_below): one vertex at a time in `order`. Otherwise colour by colour, decide then move.
+// Sweeps until a sweep gains no more than tol (fixed point) or L sweeps. Serial (fast mode, graphs below
+// Params::serial_below): one vertex at a time in `order`. Otherwise (deterministic mode) colour by colour, decide then
+// move.
 template <class W>
 int move_nodes(const G<W> g, const i64* kf, double gf, double tol, int L, bool serial, const i32* col, i32* com,
                i64* K, char* aff, i32* tgt, double* gv, const std::vector<i32>& order, const std::vector<i64>& cstart,
@@ -582,7 +623,7 @@ int move_nodes(const G<W> g, const i64* kf, double gf, double tol, int L, bool s
                 if (!aff[u]) continue;
                 aff[u] = 0;
                 double x;
-                const i32 c = best<false>(g, u, com, K, kf, gf, s, x);
+                const i32 c = best<false, false>(g, u, com, K, kf, gf, s, x);
                 const i32 d = com[u];
                 if (c == d) continue;
                 K[d] -= kf[u];
@@ -613,7 +654,7 @@ int move_nodes(const G<W> g, const i64* kf, double gf, double tol, int L, bool s
         if (!aff[u]) return;
         aff[u] = 0;
         double x;
-        const i32 b = best<false>(g, u, com, K, kf, gf, s, x);
+        const i32 b = best<false, true>(g, u, com, K, kf, gf, s, x);
         if (b != com[u]) {
             tgt[u] = b;
             gv[u] = x;
@@ -713,7 +754,7 @@ int move_async(const G<W> g, const i64* kf, double gf, double tol, int L, i32* c
                 if (!ld(aff[u])) continue;
                 st(aff[u], (char)0);
                 double x;
-                const i32 b = best<true>(g, u, com, K, kf, gf, s, x);
+                const i32 b = best<true, false>(g, u, com, K, kf, gf, s, x);
                 const i32 d = com[u];
                 if (b == d) continue;
                 __atomic_fetch_sub(&K[d], kf[u], __ATOMIC_RELAXED);
@@ -763,93 +804,174 @@ void refine_init(const G<W> g, const i64* kf, const i32* P, i32* R, i64* Kr, i32
     }
 }
 
-// Deterministic mode: communities are independent; each is refined by one thread, in a random order of its vertices
-// with its own random sequence, so the result does not depend on the threads.
+// out = the x of in[0, m) (in null: 0 .. m - 1) with f(x) true, in order; f runs once per x, on the team. in may be
+// out's data.
+template <class F>
+void filter(const i32* in, i64 m, std::vector<i32>& out, std::vector<i32>& tmp, int T, F f) {
+    if (tmp.size() < (size_t)m) tmp.resize(m);
+    const int nt = m < 8 * SMALL_SWEEP ? 1 : team(T);
+    std::vector<i64> cnt((size_t)nt + 1, 0);
+#pragma omp parallel num_threads(nt) if (nt > 1)
+    {
+        const int t = omp_get_thread_num(), k = omp_get_num_threads();
+        const i64 a = m * t / k, z = m * (t + 1) / k;
+        i64 c = a;
+        for (i64 i = a; i < z; ++i) {
+            const i32 x = in ? in[i] : (i32)i;
+            if (f(x)) tmp[c++] = x;
+        }
+        cnt[t + 1] = c - a;
+#pragma omp barrier
+#pragma omp single
+        {
+            for (int j = 0; j < k; ++j) cnt[j + 1] += cnt[j];
+            out.resize(cnt[k]);
+        }
+        std::copy(tmp.begin() + a, tmp.begin() + c, out.begin() + cnt[t]);
+    }
+}
+
+// Deterministic mode, the GPU build's refinement (both give the same parts): rounds, round t letting wave
+// t % REFINE_WAVES decide (a vertex's wave from wkey), every decision on the state before the round. A singleton u
+// well connected to its community picks a well-connected part of it with gain >= 0, or stays: the largest
+// gain / theta plus Gumbel noise from (key, t, u, part), staying counted as gain 0 (theta 0: the best gain, if > 0);
+// ties to the smaller id. Then the accepted moves apply: u moves unless it is the smaller end of a pair that chose
+// each other, and only if its target stays; joiners of one part also turn their edges to each other internal. A
+// vertex that stayed or moved decides no more; one whose move was not accepted tries again at its wave's next turn,
+// unless somebody joined it. Stops when REFINE_WAVES rounds in a row moved nothing, after REFINE_ROUNDS turns of each
+// wave, or when nobody is left. Returns the rounds.
 template <class W>
-void refine(const G<W> g, const i64* kf, double gf, double theta, u64 key, const i32* P, const i64* K, i32* R,
-            i64* Kr, i32* size, i64* cext, std::vector<i64>& off, std::vector<i32>& mem, std::vector<i32>& comms, int T,
-            std::vector<Scratch>& sc) {
+int refine_waves(const G<W> g, const i64* kf, double gf, double theta, u64 key, u64 wkey, const i32* P, const i64* K,
+                 i32* R, i64* Kr, i32* size, i64* cext, double* kw, char* act, i32* tgt, i64* wtr,
+                 std::vector<i32> (&lst)[REFINE_WAVES], std::vector<i32>& tmp, int T, std::vector<Scratch>& sc) {
     const i32 n = g.n;
-    off.assign((size_t)n + 1, 0);
-    for (i32 u = 0; u < n; ++u) ++off[P[u] + 1];
-    comms.clear();
-    for (i32 c = 0; c < n; ++c) {
-        if (off[c + 1] > 0) comms.push_back(c);
-        off[c + 1] += off[c];
-    }
-    {
-        std::vector<i64> pos(off.begin(), off.end() - 1);
-        for (i32 u = 0; u < n; ++u) mem[pos[P[u]]++] = u;
-    }
-    std::stable_sort(comms.begin(), comms.end(),
-                     [&](i32 a, i32 b) { return off[a + 1] - off[a] > off[b + 1] - off[b]; });  // load balance only
     refine_init(g, kf, P, R, Kr, size, cext, T);
-#pragma omp parallel num_threads(team(T)) if (T > 1)
-    {
-        Scratch& s = sc[omp_get_thread_num()];
-#pragma omp for schedule(dynamic, 1)
-        for (size_t q = 0; q < comms.size(); ++q) {
-            const i32 c = comms[q];
-            const i64 a = off[c], z = off[c + 1];
-            const i64 St = K[c];
-            if (z - a == 1) continue;
-            Seq rng{mix(key ^ (u64)c)};
-            s.perm.assign(mem.begin() + a, mem.begin() + z);
-            for (i64 i = (i64)s.perm.size() - 1; i > 0; --i) std::swap(s.perm[i], s.perm[rng.next() % (u64)(i + 1)]);
-            for (size_t j = 0; j < s.perm.size(); ++j) {
-                const i32 u = s.perm[j];
-                if (j + PFR < s.perm.size()) {
-                    const i32 v = s.perm[j + PFR];
-                    pf_row(g, v);
-                    __builtin_prefetch(&R[v]);
-                    __builtin_prefetch(&cext[v]);
-                }
-                const i32 d = R[u];
-                if (size[d] != 1) continue;
-                const i64 ku = Kr[d];
-                if ((double)cext[d] < gf * (double)ku * (double)(St - ku)) continue;  // u not well connected
-                Scratch::Acc a = s.acc();
-                pick<false>(g, g.ptr[u], g.end[u], P, c, u, R, a);  // edges out of c: under u (= d), skipped below
-                s.put(a);
-                const i64 eu = cext[d];  // u's weight to the rest of its community
-                Kr[d] = 0;
-                size[d] = 0;
-                s.cc.assign(1, d);  // staying alone: gain 0
-                s.cg.assign(1, 0.0);
-                double top = 0;
-                i32 pick = d;
-                const double gk = gf * (double)ku;
-                for (i32 i = 0; i < s.k; ++i) {
-                    const i32 r = s.cand[i];
-                    if (r == d || (double)cext[r] < gf * (double)Kr[r] * (double)(St - Kr[r]))
-                        continue;  // part not well connected
-                    const double x = (double)s.cw[i] - gk * (double)Kr[r];
-                    if (x < 0) continue;
-                    s.cc.push_back(r);
-                    s.cg.push_back(x);
-                    if (x > top) {
-                        top = x;
-                        pick = r;
-                    }
-                }
-                if (theta > 0 && s.cc.size() > 1) {
-                    s.cum.resize(s.cc.size());
-                    for (size_t i = 0; i < s.cc.size(); ++i) s.cum[i] = (s.cg[i] - top) / theta;
-                    exp_neg_batch(s.cum.data(), (i32)s.cc.size());
-                    double t = 0;
-                    for (size_t i = 0; i < s.cc.size(); ++i) s.cum[i] = t += s.cum[i];
-                    const double x = rng.unit() * t;
-                    size_t i = std::upper_bound(s.cum.begin(), s.cum.end(), x) - s.cum.begin();
-                    pick = s.cc[std::min(i, s.cc.size() - 1)];
-                }
-                R[u] = pick;
-                Kr[pick] += ku;
-                size[pick] += 1;
-                if (pick != d) cext[pick] += eu - 2 * s.cw[s.slot[pick]];  // u's edges into pick turn internal
-                s.clear();
+    auto part_kw = [&](i64 St, i32 p) {  // p's total, -1 when p is not well connected (St: its community's)
+        const i64 kr = Kr[p];
+        return (double)cext[p] < gf * (double)kr * (double)(St - kr) ? -1.0 : (double)kr;
+    };
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
+    for (i32 u = 0; u < n; ++u) {
+        act[u] = 1;
+        tgt[u] = -1;
+        kw[u] = part_kw(K[P[u]], u);
+    }
+    for (int v = 0; v < REFINE_WAVES; ++v)
+        filter(nullptr, n, lst[v], tmp, T, [&](i32 u) { return mix(wkey ^ (u64)u) % REFINE_WAVES == (u64)v; });
+    const double inv = 1.0 / theta;
+    const bool rnd = theta > 0 && inv < INFINITY;  // theta so small that 1 / theta overflows: the best part
+    auto decide = [&](i32 u, u64 rkey, Scratch& s) {  // tgt[u] and wtr[u], or act[u] = 0 (stays)
+        if (kw[u] < 0) {  // u not well connected
+            act[u] = 0;
+            return;
+        }
+        Scratch::Acc a = s.acc();
+        pick<false>(g, g.ptr[u], g.end[u], P, P[u], u, R, a);  // edges out of u's community: under u, skipped below
+        s.put(a);
+        const double gk = gf * (double)kf[u];
+        double top = -1;  // the best gain >= 0 (-1: none)
+        i32 b = u;
+        for (i32 i = 0; i < s.k; ++i) {
+            const i32 p = s.cand[i];
+            const double kr = kw[p];
+            if (p == u || kr < 0) continue;  // part not well connected
+            const double x = (double)s.cw[i] - gk * kr;
+            if (x >= 0 && (x > top || (x == top && p < b))) {
+                top = x;
+                b = p;
             }
         }
+        if (top <= 0) b = u;  // without randomness only a positive gain moves u
+        if (rnd && top >= 0) {
+            double bs = -INFINITY;
+            i32 bp = INT_MAX;
+            if (-top * inv > -GUMBEL_CUT) {
+                bs = -top * inv + (double)gumbel(rkey, u, u);
+                bp = u;
+            }
+            for (i32 i = 0; i < s.k; ++i) {
+                const i32 p = s.cand[i];
+                const double kr = kw[p];
+                if (p == u || kr < 0) continue;
+                const double x = (double)s.cw[i] - gk * kr;
+                if (x < 0) continue;
+                const double z = (x - top) * inv;
+                if (z <= -GUMBEL_CUT) continue;
+                const double sc = z + (double)gumbel(rkey, u, p);
+                if (sc > bs || (sc == bs && p < bp)) {
+                    bs = sc;
+                    bp = p;
+                }
+            }
+            if (bp != INT_MAX) b = bp;  // always: the best part's z is 0
+        }
+        if (b == u)
+            act[u] = 0;
+        else {
+            tgt[u] = b;
+            wtr[u] = s.cw[s.slot[b]];
+        }
+        s.clear();
+    };
+    auto moving = [&](i32 u) {  // u moves unless it is the smaller end of a pair that chose each other
+        const i32 t = tgt[u];
+        return t >= 0 && !(tgt[t] == u && u < t);
+    };
+    auto accepted = [&](i32 u) { return moving(u) && !moving(tgt[u]); };  // ... and its target stays
+    auto apply = [&](i32 u) -> i64 {
+        if (!accepted(u)) return 0;
+        const i32 p = tgt[u];
+        i64 co = 0;  // edges to others joining p now
+        for (i64 e = g.ptr[u]; e < g.end[u]; ++e) {
+            const i32 v = g.idx[e];
+            if (v != u && tgt[v] == p && accepted(v)) co += g.wt(e);
+        }
+        R[u] = p;
+        __atomic_fetch_add(&Kr[p], kf[u], __ATOMIC_RELAXED);
+        __atomic_fetch_add(&size[p], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cext[p], cext[u] - 2 * wtr[u] - co, __ATOMIC_RELAXED);
+        size[u] = 0;
+        Kr[u] = 0;
+        act[u] = 0;
+        return 1;
+    };
+    auto keep = [&](i32 u) {  // after the round: clear u's choice; refresh the part u joined; u to decide again?
+        tgt[u] = -1;
+        const i32 p = R[u];
+        if (p != u) {
+            const double x = part_kw(K[P[u]], p);  // the same value from every vertex that joined p
+            __atomic_store(&kw[p], &x, __ATOMIC_RELAXED);
+        }
+        return act[u] && size[u] == 1 && p == u;
+    };
+    i64 left = 0;
+    for (auto& l : lst) left += (i64)l.size();
+    int t = 0, idle = 0;
+    while (t < REFINE_ROUNDS * REFINE_WAVES && left > 0) {
+        std::vector<i32>& L = lst[t % REFINE_WAVES];
+        const u64 rkey = mix(key ^ (u64)t);  // this round's draws
+        const i64 m = (i64)L.size();
+        i64 moved = 0;
+#pragma omp parallel num_threads(team(T)) if (T > 1 && m >= SMALL_SWEEP)
+        {
+            Scratch& s = sc[omp_get_thread_num()];
+#pragma omp for schedule(dynamic, 256)
+            for (i64 i = 0; i < m; ++i) {
+                if (i + (i64)PFR < m) pf_row(g, L[i + PFR]);
+                const i32 u = L[i];
+                if (act[u] && size[u] == 1 && R[u] == u) decide(u, rkey, s);
+            }
+#pragma omp for schedule(dynamic, 256) reduction(+ : moved)
+            for (i64 i = 0; i < m; ++i) moved += apply(L[i]);
+        }
+        filter(L.data(), m, L, tmp, T, keep);
+        left = 0;
+        for (auto& l : lst) left += (i64)l.size();
+        ++t;
+        idle = moved == 0 ? idle + 1 : 0;
+        if (idle >= REFINE_WAVES) break;
     }
+    return t;
 }
 
 // Fast mode: all vertices at once, in blocks (blocks()), each with its own random sequence. u's part is u until u
@@ -1109,11 +1231,11 @@ i32 distinct(i32 n, const i32* lab, std::vector<char>& seen, int T) {
 // read, or zeroed where it is used). One call at a time.
 struct Work {
     std::vector<Scratch> sc;
-    std::vector<double> k, gv;
-    std::vector<i64> kf0, K, Kr, cext, cstart, cstart0, off, kf, kf_next, cnt;
-    std::vector<i32> q, com, P, R, size, newid, map, init, tgt, col, order, mem, ren, comms, order0, col0, first, ids,
-        lab;
-    std::vector<char> aff, seen;
+    std::vector<double> k, gv, kw;
+    std::vector<i64> kf0, K, Kr, cext, cstart, cstart0, off, kf, kf_next, cnt, wtr;
+    std::vector<i32> q, com, P, R, size, newid, map, init, tgt, col, order, mem, ren, order0, col0, first, ids, lab,
+        rtmp, rl[REFINE_WAVES];
+    std::vector<char> aff, seen, act;
     Level lv[2];
     bool done = true;  // false while a call runs: one that did not finish (bad_alloc) may have left a scan open
 };
@@ -1131,17 +1253,25 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
     double tw = 0, ta = 0, tlv = 0;
     auto& q = wk.q;
 
-    // fixed point: the largest power of two that keeps 2m below 2^61
-    auto& k = wk.k;
-    k.resize(n);
-#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
-    for (i32 u = 0; u < n; ++u) {
-        double x = 0;
-        for (i64 e = ptr[u]; e < ptr[u + 1]; ++e) x += (double)w[e];
-        k[u] = x;
-    }
+    // fixed point: the largest power of two that keeps 2m below 2^61; deterministic mode: that keeps 2m's bound
+    // nnz * (largest weight) below 2^61, exact (the GPU build sums 2m in another order: its last bits may differ)
     double two_m_d = 0;
-    for (i32 u = 0; u < n; ++u) two_m_d += k[u];
+    if (det) {
+        double mw = 0;
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1) reduction(max : mw)
+        for (i64 e = ptr[0]; e < ptr[n]; ++e) mw = std::max(mw, (double)w[e]);
+        two_m_d = (double)(ptr[n] - ptr[0]) * mw;
+    } else {
+        auto& k = wk.k;
+        k.resize(n);
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
+        for (i32 u = 0; u < n; ++u) {
+            double x = 0;
+            for (i64 e = ptr[u]; e < ptr[u + 1]; ++e) x += (double)w[e];
+            k[u] = x;
+        }
+        for (i32 u = 0; u < n; ++u) two_m_d += k[u];
+    }
     q.resize(n);
     std::iota(q.begin(), q.end(), 0);
     if (two_m_d > 0) {
@@ -1173,7 +1303,7 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
             for (int t = 0; t < T; ++t) sc[t].init(n, fresh);  // each thread touches its own arrays first
             auto &com = wk.com, &P = wk.P, &R = wk.R, &size = wk.size, &newid = wk.newid, &map = wk.map,
                  &init = wk.init, &tgt = wk.tgt, &col = wk.col, &order = wk.order, &mem = wk.mem, &ren = wk.ren,
-                 &comms = wk.comms, &order0 = wk.order0, &col0 = wk.col0;
+                 &order0 = wk.order0, &col0 = wk.col0;
             auto &K = wk.K, &Kr = wk.Kr, &cext = wk.cext, &cstart = wk.cstart, &cstart0 = wk.cstart0, &off = wk.off,
                  &kf = wk.kf, &kf_next = wk.kf_next;
             auto& aff = wk.aff;
@@ -1188,6 +1318,9 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                 tgt.resize(n);
                 col.resize(n);
                 gv.resize(n);
+                wk.kw.resize(n);
+                wk.wtr.resize(n);
+                wk.act.resize(n);
             }
             ta = now();
 
@@ -1200,7 +1333,7 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                 auto level = [&](const auto& g, int lvl, Level& dst) -> bool {
                     const i32 nl = g.n;
                     const double tl = now();
-                    const bool serial = nl < p.serial_below;
+                    const bool serial = !det && nl < p.serial_below;
                     const u64 key = name(p.seed, lvl ? (u64)it : 0, (u64)lvl, COLOUR);  // level 0: same every iteration
                     i32 ncol = 1;
                     if (serial) {
@@ -1255,9 +1388,12 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                     }
                     std::copy(com.begin(), com.begin() + nl, P.begin());
                     const u64 rkey = name(p.seed, (u64)it, (u64)lvl, REFINE);
+                    int rounds = 0;
                     if (det)
-                        refine(g, kf.data(), gf, theta, rkey, P.data(), K.data(), R.data(), Kr.data(), size.data(),
-                               cext.data(), off, mem, comms, T, sc);
+                        rounds = refine_waves(g, kf.data(), gf, theta, rkey, name(p.seed, (u64)it, (u64)lvl, ORDER) ^ REFINE,
+                                              P.data(), K.data(), R.data(), Kr.data(), size.data(), cext.data(),
+                                              wk.kw.data(), wk.act.data(), tgt.data(), wk.wtr.data(), wk.rl, wk.rtmp, T,
+                                              sc);
                     else
                         refine_async(g, kf.data(), gf, theta, rkey, P.data(), K.data(), R.data(), Kr.data(),
                                      size.data(), cext.data(), T, sc);
@@ -1276,8 +1412,9 @@ void partition(i32 n, const i64* ptr, const i32* idx, const W* w, const Params& 
                     tol /= p.tolerance_drop;
                     tlv += now() - tl;
                     if (verbose())
-                        std::fprintf(stderr, ", %d parts, %.3fs (colour %.3f, move %.3f, refine %.3f, aggregate %.3f)\n",
-                                     nR, now() - tl, tc - tl, tm - tc, tr - tm, now() - tr);
+                        std::fprintf(stderr,
+                                     ", %d rounds, %d parts, %.3fs (colour %.3f, move %.3f, refine %.3f, aggregate %.3f)\n",
+                                     rounds, nR, now() - tl, tc - tl, tm - tc, tr - tm, now() - tr);
                     return false;
                 };
                 bool done = level(g0, 0, lv[0]);
