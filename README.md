@@ -121,8 +121,8 @@ rule:
 The GPU runs these same steps, so it gives the CPU's labels. The tests check identical labels at 1-4 threads, on
 every compiled version the test machine can run and, when it has a GPU, on the GPU; the timing run checks 1, 2, 4, 8
 and 16 threads. On the seven graphs of the speed tables (r 0.5, 2 and 10, seeds 0 and 1) the GPU's labels equal the
-CPU's on a V100, an RTX 2080 Ti, an RTX 3090 and an L40S, and so do all 240 runs of the quality table below
-(on the L40S). Another seed gives another partition of the same quality, as another igraph seed does. When
+CPU's on a V100, an RTX 2080 Ti, an RTX 3090, an L40S and an H100, and so do all 240 runs of the quality table
+below (on the L40S). Another seed gives another partition of the same quality, as another igraph seed does. When
 `num_threads` equals the CPUs the process may run on, each thread is pinned to one CPU for the call (as eca-umap;
 `pin_threads=False` turns it off).
 
@@ -173,70 +173,75 @@ eca-leiden 0.90799, standard deviation 16-18 for both). Details and every other 
 
 ## Speed
 
-Seconds per call on one 16-CPU allocation of a Xeon Gold 5118 node (2.3 GHz) that other jobs shared, all columns in
-the same job: eca-leiden 0.2.0 as a pool task runs it (the process's CPU set is the T CPUs, so the threads are
-pinned), best of 3, the whole call including the input check, in both modes and as it was before them (commit
-9e779b9); igraph's `community_leiden` called directly (two iterations, mean of seeds 0-2); scanpy's
-`sc.tl.leiden(flavor="igraph", n_iterations=2)`; GVE-Leiden as published (one iteration; threads race, so its result
-changes from run to run), best of 3. The other jobs slowed every program's runs on one and four threads
-(docs/experiments.md, section 51).
+Seconds per call on 16 CPUs of a Xeon Gold 5118 node (2.3 GHz; 12 of the CPUs on one socket, 4 on the other) that
+ran nothing else, all columns in the same job: eca-leiden 0.2.0, best of 3, the whole call including the input check,
+in both modes and as it was before them (commit 9e779b9); igraph's `community_leiden` called directly (two
+iterations, mean of seeds 0-2); scanpy's `sc.tl.leiden(flavor="igraph", n_iterations=2)`; GVE-Leiden as published
+(one iteration; threads race, so its result changes from run to run), best of 3. eca-leiden pins its threads when
+they match the process's CPUs, as in a pool task: here on 16 threads. Four threads run unpinned, wherever the kernel
+puts them, and their times differ between jobs (by up to 1.5 times for every program, GVE's too; docs/experiments.md,
+section 52): compare that column within the table only.
 
 | graph, r | fast 1 / 4 / 16 threads | deterministic 1 / 4 / 16 | before (9e779b9) 1 / 4 / 16 | igraph | scanpy | GVE-Leiden 1 / 4 / 16 |
 |---|---|---|---|---|---|---|
-| OSP sample (9,007), 0.5 | 0.047 / 0.031 / 0.020 | 0.050 / 0.038 / 0.037 | 0.062 / 0.050 / 0.045 | 0.111 |  |  |
-| OSP sample, 2 | 0.064 / 0.040 / 0.028 | 0.068 / 0.064 / 0.052 | 0.084 / 0.071 / 0.053 | 0.132 |  |  |
-| lung zoom-in (17,756), 0.5 | 0.084 / 0.047 / 0.028 | 0.084 / 0.067 / 0.058 | 0.105 / 0.069 / 0.053 | 0.213 |  |  |
-| lung zoom-in, 2 | 0.104 / 0.060 / 0.036 | 0.113 / 0.087 / 0.068 | 0.136 / 0.088 / 0.060 | 0.201 |  |  |
-| PBMC68k T cells (57,592), 0.5 | 0.385 / 0.172 / 0.072 | 0.416 / 0.219 / 0.157 | 0.537 / 0.267 / 0.202 | 1.769 |  |  |
-| PBMC68k T cells, 2 | 0.577 / 0.247 / 0.107 | 0.610 / 0.321 / 0.239 | 0.757 / 0.354 / 0.261 | 2.010 |  |  |
-| lung cross-sample (58,712), 0.5 | 0.300 / 0.110 / 0.058 | 0.328 / 0.169 / 0.108 | 0.396 / 0.181 / 0.113 | 1.098 |  |  |
-| lung cross-sample, 2 | 0.386 / 0.177 / 0.076 | 0.429 / 0.222 / 0.139 | 0.515 / 0.233 / 0.131 | 1.094 |  |  |
-| PBMC68k cross-sample (67,573), 0.5 | 0.449 / 0.194 / 0.079 | 0.492 / 0.243 / 0.164 | 0.633 / 0.285 / 0.207 | 2.057 | 5.929 | 0.469 / 0.236 / 0.121 |
-| PBMC68k cross-sample, 2 | 0.646 / 0.276 / 0.112 | 0.678 / 0.340 / 0.231 | 0.834 / 0.372 / 0.236 | 2.339 | 5.609 | 0.492 / 0.263 / 0.118 |
-| lymph node cross-sample (122,695), 0.5 | 0.830 / 0.352 / 0.128 | 1.066 / 0.441 / 0.240 | 1.239 / 0.513 / 0.301 | 4.520 | 10.056 | 0.858 / 0.401 / 0.170 |
-| lymph node cross-sample, 2 | 1.104 / 0.449 / 0.173 | 1.333 / 0.476 / 0.330 | 1.684 / 0.615 / 0.313 | 4.544 | 10.291 | 0.897 / 0.418 / 0.172 |
-| parse-5M heart (360,570), 0.5 | 3.392 / 1.215 / 0.445 | 4.047 / 1.600 / 0.744 | 4.644 / 1.876 / 1.286 | 20.403 | 37.525 | 2.408 / 1.132 / 0.417 |
-| parse-5M heart, 2 | 4.668 / 1.601 / 0.563 | 5.741 / 2.108 / 1.024 | 6.424 / 2.017 / 1.149 | 23.913 | 43.865 | 2.500 / 1.135 / 0.459 |
+| OSP sample (9,007), 0.5 | 0.050 / 0.032 / 0.019 | 0.046 / 0.040 / 0.037 | 0.054 / 0.047 / 0.043 | 0.094 |  |  |
+| OSP sample, 2 | 0.046 / 0.041 / 0.027 | 0.056 / 0.053 / 0.051 | 0.073 / 0.060 / 0.058 | 0.108 |  |  |
+| lung zoom-in (17,756), 0.5 | 0.070 / 0.049 / 0.024 | 0.073 / 0.062 / 0.052 | 0.094 / 0.063 / 0.052 | 0.177 |  |  |
+| lung zoom-in, 2 | 0.073 / 0.053 / 0.033 | 0.095 / 0.076 / 0.064 | 0.119 / 0.076 / 0.057 | 0.171 |  |  |
+| PBMC68k T cells (57,592), 0.5 | 0.271 / 0.159 / 0.071 | 0.360 / 0.217 / 0.151 | 0.472 / 0.267 / 0.202 | 1.390 |  |  |
+| PBMC68k T cells, 2 | 0.406 / 0.222 / 0.096 | 0.525 / 0.314 / 0.229 | 0.653 / 0.333 / 0.250 | 1.604 |  |  |
+| lung cross-sample (58,712), 0.5 | 0.206 / 0.126 / 0.053 | 0.282 / 0.164 / 0.103 | 0.346 / 0.183 / 0.113 | 0.924 |  |  |
+| lung cross-sample, 2 | 0.271 / 0.149 / 0.071 | 0.372 / 0.204 / 0.131 | 0.447 / 0.231 / 0.136 | 0.920 |  |  |
+| PBMC68k cross-sample (67,573), 0.5 | 0.360 / 0.169 / 0.074 | 0.425 / 0.240 / 0.159 | 0.542 / 0.274 / 0.201 | 1.647 | 5.042 | 0.399 / 0.224 / 0.119 |
+| PBMC68k cross-sample, 2 | 0.463 / 0.237 / 0.101 | 0.598 / 0.329 / 0.222 | 0.747 / 0.355 / 0.237 | 1.974 | 5.103 | 0.445 / 0.247 / 0.132 |
+| lymph node cross-sample (122,695), 0.5 | 0.633 / 0.317 / 0.116 | 0.889 / 0.428 / 0.234 | 1.098 / 0.481 / 0.284 | 3.824 | 9.127 | 0.825 / 0.382 / 0.155 |
+| lymph node cross-sample, 2 | 0.840 / 0.405 / 0.155 | 1.222 / 0.560 / 0.312 | 1.511 / 0.584 / 0.320 | 4.085 | 9.726 | 0.831 / 0.389 / 0.160 |
+| parse-5M heart (360,570), 0.5 | 2.697 / 1.064 / 0.389 | 3.644 / 1.487 / 0.701 | 4.379 / 1.726 / 1.238 | 17.555 | 35.374 | 2.172 / 1.078 / 0.381 |
+| parse-5M heart, 2 | 3.676 / 1.411 / 0.509 | 4.931 / 1.998 / 0.922 | 5.827 / 2.392 / 1.096 | 19.382 | 38.009 | 2.288 / 1.111 / 0.403 |
 
-On 16 threads the fast mode takes 35-58 % of the time it took before on the five graphs of 57,592 cells and more; it
-is faster than GVE on PBMC68k and the lymph node at r 0.5 (0.079 against 0.121 s on PBMC68k), level with it at r 2,
-and slower on the heart (0.445 against 0.417 s at r 0.5, 0.563 against 0.459 s at r 2), where it runs two and three
-iterations and GVE one. GVE's modularity is lower (PBMC68k r 0.5 0.8473-0.8534 against 0.8545 for the fast mode on 16
-threads and 0.8534 for igraph; heart r 2 0.7331-0.7420 against 0.7613 and 0.7585). On one thread the fast mode takes
-17-35 % of igraph's time on those five (heart: 3.4 against 20.4 s) and 39-52 % on the two small ones (scanpy's:
-8-12 %). The deterministic mode takes 1.7-2.2 times the fast mode's time on 16 threads and 1.0-1.3 times on one. Several
+On 16 threads the fast mode takes 31-52 % of the time it took before on the five graphs of 57,592 cells and more. It
+is faster than GVE on PBMC68k at both resolutions (r 0.5: 0.074 against 0.119 s) and on the lymph node at r 0.5, level
+with it on the lymph node at r 2 and on the heart at r 0.5 (0.389 against 0.381 s), and slower on the heart at r 2
+(0.509 against 0.403 s), where it runs three iterations and GVE one. GVE's modularity is lower in five of these six
+rows (PBMC68k r 0.5: 0.8479-0.8535 over its nine runs against 0.8544 for the fast mode on 16 threads and 0.8534 for
+igraph; heart r 2: 0.7329-0.7425 against 0.7615 and 0.7585); on the lymph node at r 0.5 its runs span 0.8825-0.8877
+around the fast mode's 0.8849 (igraph 0.8883). On one thread the fast mode takes 15-29 % of igraph's time on those
+five (heart r 0.5: 2.7 against 17.6 s) and 40-53 % on the two small ones (scanpy's: 7-10 %). On those five the
+deterministic mode takes 1.8-2.4 times the fast mode's time on 16 threads and 1.2-1.5 times on one. Several
 resolutions at once: `leiden_many` (docs/experiments.md, section 10).
 
-On a GPU: seconds per call on one NVIDIA L40S (driver 550) and 16 CPUs of its node (Intel Xeon Gold 6426Y), all
-columns in the same job, mean over seeds 0-2 of the best of 3 calls after a first call: eca-leiden's two GPU modes on
-a CuPy matrix already on the GPU, the fast mode also on a scipy matrix (copied to the GPU in the call); the native
-CUDA engine of rapids-singlecell's pull request #837 (commit 42328b8, not merged; the engine call `rsc.tl.leiden`
-makes, on the CuPy matrix, with eca-leiden's number of iterations); cuGraph 25.12's `leiden` on a graph built
-beforehand (building it takes another 2-21 ms; one iteration); eca-leiden on the CPU with 16 threads.
+On a GPU: seconds per call on one NVIDIA L40S and one H100 (driver 550), each cell L40S / H100, and 16 CPUs of each
+GPU's node (Intel Xeon Gold 6426Y; Xeon Platinum 8462Y+), all columns of a GPU in the same job, mean over seeds 0-2 of
+the best of 3 calls after a first call: eca-leiden's two GPU modes on a CuPy matrix already on the GPU, the fast mode
+also on a scipy matrix (copied to the GPU in the call); the native CUDA engine of rapids-singlecell's pull request #837
+(commit 42328b8, not merged; the engine call `rsc.tl.leiden` makes, on the CuPy matrix, with eca-leiden's number of
+iterations); cuGraph 25.12's `leiden` on a graph built beforehand (building it takes another 2-21 ms; one iteration);
+eca-leiden on the CPU with 16 threads.
 
 | graph, r | GPU fast | GPU fast, scipy input | GPU deterministic | rapids-singlecell #837 | cuGraph | CPU fast, 16 threads | CPU deterministic, 16 threads |
 |---|---|---|---|---|---|---|---|
-| OSP sample (9,007), 0.5 | 0.0038 | 0.0042 | 0.010 | 0.0072 | 0.049 | 0.0090 | 0.020 |
-| OSP sample, 2 | 0.0061 | 0.0064 | 0.021 | 0.011 | 0.059 | 0.013 | 0.030 |
-| lung zoom-in (17,756), 0.5 | 0.0050 | 0.0053 | 0.012 | 0.0074 | 0.101 | 0.014 | 0.030 |
-| lung zoom-in, 2 | 0.0065 | 0.0070 | 0.016 | 0.010 | 0.097 | 0.019 | 0.038 |
-| PBMC68k T cells (57,592), 0.5 | 0.0073 | 0.0083 | 0.023 | 0.011 | 0.098 | 0.044 | 0.090 |
-| PBMC68k T cells, 2 | 0.012 | 0.013 | 0.042 | 0.017 | 0.174 | 0.063 | 0.139 |
-| lung cross-sample (58,712), 0.5 | 0.0070 | 0.0080 | 0.017 | 0.0097 | 0.152 | 0.038 | 0.066 |
-| lung cross-sample, 2 | 0.0092 | 0.010 | 0.021 | 0.014 | 0.151 | 0.048 | 0.083 |
-| PBMC68k cross-sample (67,573), 0.5 | 0.0080 | 0.0091 | 0.026 | 0.011 | 0.121 | 0.049 | 0.099 |
-| PBMC68k cross-sample, 2 | 0.012 | 0.013 | 0.037 | 0.017 | 0.202 | 0.067 | 0.137 |
-| lymph node cross-sample (122,695), 0.5 | 0.011 | 0.013 | 0.032 | 0.014 | 0.170 | 0.082 | 0.145 |
-| lymph node cross-sample, 2 | 0.015 | 0.017 | 0.040 | 0.019 | 0.179 | 0.108 | 0.190 |
-| parse-5M heart (360,570), 0.5 | 0.023 | 0.032 | 0.060 | 0.026 | 0.616 | 0.259 | 0.441 |
-| parse-5M heart, 2 | 0.033 | 0.041 | 0.081 | 0.039 | 0.492 | 0.334 | 0.597 |
+| OSP sample (9,007), 0.5 | 0.0038 / 0.0040 | 0.0042 / 0.0046 | 0.010 / 0.012 | 0.0072 / 0.0086 | 0.049 / 0.063 | 0.0090 / 0.0081 | 0.020 / 0.018 |
+| OSP sample, 2 | 0.0061 / 0.0065 | 0.0064 / 0.0072 | 0.021 / 0.023 | 0.011 / 0.012 | 0.059 / 0.081 | 0.013 / 0.011 | 0.030 / 0.027 |
+| lung zoom-in (17,756), 0.5 | 0.0050 / 0.0052 | 0.0053 / 0.0057 | 0.012 / 0.014 | 0.0074 / 0.0088 | 0.101 / 0.124 | 0.014 / 0.010 | 0.030 / 0.028 |
+| lung zoom-in, 2 | 0.0065 / 0.0071 | 0.0070 / 0.0077 | 0.016 / 0.018 | 0.010 / 0.012 | 0.097 / 0.124 | 0.019 / 0.013 | 0.038 / 0.035 |
+| PBMC68k T cells (57,592), 0.5 | 0.0073 / 0.0073 | 0.0083 / 0.0085 | 0.023 / 0.025 | 0.011 / 0.012 | 0.098 / 0.115 | 0.044 / 0.033 | 0.090 / 0.086 |
+| PBMC68k T cells, 2 | 0.012 / 0.011 | 0.013 / 0.012 | 0.042 / 0.043 | 0.017 / 0.018 | 0.174 / 0.209 | 0.063 / 0.047 | 0.139 / 0.130 |
+| lung cross-sample (58,712), 0.5 | 0.0070 / 0.0071 | 0.0080 / 0.0080 | 0.017 / 0.018 | 0.0097 / 0.011 | 0.152 / 0.181 | 0.038 / 0.026 | 0.066 / 0.059 |
+| lung cross-sample, 2 | 0.0092 / 0.0092 | 0.010 / 0.010 | 0.021 / 0.023 | 0.014 / 0.016 | 0.151 / 0.180 | 0.048 / 0.034 | 0.083 / 0.075 |
+| PBMC68k cross-sample (67,573), 0.5 | 0.0080 / 0.0077 | 0.0091 / 0.0090 | 0.026 / 0.027 | 0.011 / 0.012 | 0.121 / 0.138 | 0.049 / 0.037 | 0.099 / 0.091 |
+| PBMC68k cross-sample, 2 | 0.012 / 0.011 | 0.013 / 0.013 | 0.037 / 0.038 | 0.017 / 0.018 | 0.202 / 0.235 | 0.067 / 0.050 | 0.137 / 0.124 |
+| lymph node cross-sample (122,695), 0.5 | 0.011 / 0.010 | 0.013 / 0.012 | 0.032 / 0.034 | 0.014 / 0.014 | 0.170 / 0.188 | 0.082 / 0.060 | 0.145 / 0.129 |
+| lymph node cross-sample, 2 | 0.015 / 0.014 | 0.017 / 0.016 | 0.040 / 0.041 | 0.019 / 0.020 | 0.179 / 0.197 | 0.108 / 0.080 | 0.190 / 0.168 |
+| parse-5M heart (360,570), 0.5 | 0.023 / 0.020 | 0.032 / 0.028 | 0.060 / 0.061 | 0.026 / 0.023 | 0.616 / 0.482 | 0.259 / 0.208 | 0.441 / 0.401 |
+| parse-5M heart, 2 | 0.033 / 0.028 | 0.041 / 0.035 | 0.081 / 0.081 | 0.039 / 0.034 | 0.492 / 0.403 | 0.334 / 0.263 | 0.597 / 0.569 |
 
-The GPU fast mode takes 52-89 % of rapids-singlecell's time (the gap narrows as graphs grow), 4-10 % of cuGraph's,
-and a half to a tenth of the CPU fast mode's on 16 threads. Its modularity, mean of the three seeds, is above
-rapids-singlecell's in 4 of the 14 rows (by up to 0.0057) and below it in 10 (by 0.0005-0.0036; at r 2 in every
-row), above cuGraph's in 13 (by up to 0.035). The GPU deterministic mode takes 2.3-3.6 times the GPU fast mode's time
-(1.5-2.5 times rapids-singlecell's) and 1/1.4 to 1/7.4 of the CPU deterministic mode's on 16 threads, for the same
-labels.
+The GPU fast mode takes 52-89 % (L40S) and 47-85 % (H100) of rapids-singlecell's time, the gap narrowing as graphs
+grow; 4-10 % and 4-8 % of cuGraph's; 1/2.1 to 1/11.1 and 1/1.6 to 1/10.4 of the CPU fast mode's on 16 threads of the
+same node. Its modularity, mean of the three seeds, is above rapids-singlecell's in 4 of the 14 rows on each GPU (by
+up to 0.0057 and 0.0044) and below it in 10 (by 0.0005-0.0036 and 0.0006-0.0045; at r 2 in every row), and above
+cuGraph's in 13 (by up to 0.035). The GPU deterministic mode takes 2.3-3.6 and 2.5-3.8 times the GPU fast mode's time
+(1.5-2.5 and 1.4-2.6 times rapids-singlecell's) and 1/1.4 to 1/7.4 and 1/1.2 to 1/7.0 of the CPU deterministic
+mode's on 16 threads, for the same labels.
 
 ## Build and test
 

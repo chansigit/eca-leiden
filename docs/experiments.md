@@ -1498,3 +1498,64 @@ The deterministic mode against the build before the modes (9e779b9, same job), o
 
 The refinement's rounds over all vertices scale with the threads, where one community per thread did not. On one
 thread they cost 10-15 % more.
+
+## 52. The CPU speed table on a whole node (`speed7.sh` -> `speed7-54881979.log`, `mkspeed.py`)
+
+Section 51's table came from a shared node. This job had a whole Xeon 5118 node (sh02-08n46, all 24 CPUs allocated;
+`--exclusive` is refused in this partition) and ran `speed4.py` on 16 of its CPUs, 12 on one socket and 4 on the
+other, by `taskset`: `pkg-r1` (0.2.0's source) against the build before the modes (9e779b9), igraph, scanpy, then
+GVE-Leiden. Its numbers are the README's table now. Deterministic labels identical at 1, 2, 4, 8 and 16 threads on
+all 14 graph-resolution pairs.
+
+Against section 31's job (b26f20e on a 16-CPU allocation of another 5118 node, the same script):
+
+- igraph -4 to +6 %, scanpy 0 to +7 %.
+- 16 threads: the fast mode -8 to +4 %, the build before the modes -3 to +7 %, GVE -10 to +1 %.
+- One thread: the build before the modes -3 to +8 %, GVE -6 to +2 %. The fast mode -1 to +7 % on pbmc_T, lung_cross,
+  lymph and heart360, pbmc_cross +12 % at r 0.5 and -8 % at r 2, the two small graphs -16 to +16 %; not looked into.
+- Four threads, five large graphs: the build before the modes +11 to +38 %, the fast mode -2 to +48 %, GVE +40 to
+  +44 % (its three graphs). The two small graphs -7 to +13 %.
+
+Four threads: eca-leiden pins its threads only when they match the process's CPUs (16 here, as in a pool task), and
+GVE never pins, so four threads go where the kernel puts them, on one socket or both. Section 16 measured four
+threads on two sockets at 1.27-1.29 times their time on one. Both jobs ran the same script, so the placement is the
+likely difference, not the code; not checked further. The README said since 0.1.0 that every column ran pinned ("the
+process's CPU set is the T CPUs"), which held only for 16 threads; corrected, and the four-thread column is marked
+as comparable within the table only.
+
+Within this job, on the five large graphs:
+
+- **16 threads:** the fast mode takes 31-52 % of the time of the build before the modes. Against GVE it is faster on
+  PBMC68k at both resolutions (r 0.5: 0.074 against 0.119 s) and on the lymph node at r 0.5, level on the lymph node
+  at r 2 (0.155 / 0.160 s) and the heart at r 0.5 (0.389 / 0.381 s), slower on the heart at r 2 (0.509 / 0.403 s,
+  three iterations against one). GVE's modularity over its nine runs is below the fast mode's mean on 16 threads in
+  five of the six rows; on the lymph node at r 0.5 it spans 0.8825-0.8877 around the fast mode's 0.8849.
+- **One thread:** the fast mode takes 15-29 % of igraph's time (40-53 % on the two small graphs) and 7-10 % of
+  scanpy's.
+- **The deterministic mode** against the fast mode: 1.8-2.4 times on 16 threads, 1.3-1.4 on four, 1.2-1.5 on one.
+  Against the build before the modes: 0.57-0.97 on 16 threads, 0.81-0.96 on four, 0.76-0.85 on one (section 51's
+  shared node: 0.58-1.06 on 16 threads, 0.78-0.89 on one).
+
+## 53. The H100 (`gpu-final.sh` MODE=full -> `gpu-final-54880658.log`; `final_table.py`)
+
+Section 51's job on the H100 (80 GB HBM3, driver 550; 16 CPUs of a Xeon Platinum 8462Y+ node) started seven hours
+after it was submitted, after the release; `pkg-r1`, 0.2.0's source, as on the other four GPUs.
+
+- **Tests:** 26 passed.
+- **Deterministic labels against the CPU's:** identical in 42 of 42 cases (sm_90 machine code), and the same when
+  repeated. They now match on five GPUs: V100, RTX 2080 Ti, RTX 3090, L40S and H100.
+- **Review cases and canonical labels** pass; a CuPy matrix with unsorted rows gives the deterministic labels of the
+  sorted host matrix.
+
+**Speed** (the README's GPU table, now L40S / H100 in each cell):
+
+- **Fast mode:** 47-85 % of rapids-singlecell #837's time (L40S 52-89 %), 4-8 % of cuGraph's, 1/1.6 to 1/10.4 of
+  the CPU fast mode's on 16 threads of this node.
+- **Fast-mode modularity** (mean of three seeds): above rapids-singlecell's in 4 of the 14 rows, by up to 0.0044, and
+  below it in 10 by 0.0006-0.0045, including every r 2 row. Above cuGraph's in 13 by up to 0.035; on osp_sample at
+  r 0.5 0.0037 below it.
+- **Deterministic mode:** 2.5-3.8 times the fast mode's time, 1.4-2.6 times rapids-singlecell's, 1/1.2 to 1/7.0 of
+  the CPU deterministic mode's on 16 threads.
+- **H100 against L40S:** the fast mode 14-16 % faster on the heart and -5 to +9 % on the other graphs;
+  rapids-singlecell 11-12 % faster on the heart and 5-19 % slower on the rest; cuGraph 18-22 % faster on the heart
+  and 10-37 % slower on the rest. The deterministic mode is no faster (+0 to +15 %).
