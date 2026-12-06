@@ -1559,3 +1559,54 @@ after it was submitted, after the release; `pkg-r1`, 0.2.0's source, as on the o
 - **H100 against L40S:** the fast mode 14-16 % faster on the heart and -5 to +9 % on the other graphs;
   rapids-singlecell 11-12 % faster on the heart and 5-19 % slower on the rest; cuGraph 18-22 % faster on the heart
   and 10-37 % slower on the rest. The deterministic mode is no faster (+0 to +15 %).
+
+## 54. Why rapids-singlecell #837 scores higher at r 2 (`q_iter.py`, `q_rand.py`, `edits/vcycle_cpu.py` -> `pkg-vc`, `q_vc.py`, `run_vc.sh`, `cc_check.py`; `q_iter-1.tsv`, `q_rand-1.tsv`, `vc-r2.tsv`, `vc-r2b.tsv`, `vc-r05.tsv`)
+
+Owner 2026-12-06: how much lower is our quality than rapids-singlecell #837's, and why. From sections 51 and 53 (mean
+of seeds 0-2 per row): at r 0.5 every mode of ours is level with it (+0.0005 to +0.0016 on average, both signs
+row by row, inside the seed-to-seed spread, which is 0.0002-0.013 for rsc itself); at r 2 every mode is below it on
+average by 0.0015-0.0019 (at most 0.0036, the lymph node; about 0.2-0.5 % of the value), the deterministic mode in 7
+of 7 graphs. rsc is above igraph's mean at r 2 by 0.002-0.0065, ours by 0.001-0.004. The CPU shows the same gap as
+the GPU, so all tests here ran on the CPU (one node shared with other work: the times below are rough).
+
+Deterministic mode (0.2.0's source), 7 graphs x seeds 0-2 at r 2, mean modularity minus rsc's (3 iterations):
+
+| change | mean | graphs below rsc | time |
+|---|---|---|---|
+| none (3 iterations) | -0.0018 | 7 | 1 |
+| 2 / 4 / 5 / 6 / 8 iterations | -0.0031 / -0.0014 / -0.0011 / -0.0009 / -0.0008 | 7 / 7 / 7 / 7 / 6 | 8: about 2 |
+| up to 20 sweeps per level (3 / 8 iterations) | -0.0030 / -0.0018 | 7 / 7 | |
+| refinement randomness 0 / 0.001 / 0.05 (default 0.01) | -0.0019 / -0.0019 / -0.0021 | 7 | |
+| randomness 0, 8 iterations | -0.0011 | 7 | |
+
+rsc with two iterations instead of three (section 34's job) is still above our three. More work of our kind closes
+the gap slowly, and not on the lymph node and the heart (-0.0023 and -0.0016 after 8 iterations).
+
+What rsc does beyond the original Leiden (read in its `driver.cuh`; its code not copied): after the levels of an
+iteration it takes the partition back down level by level and runs up to 4 local-moving sweeps at each level (a
+V-cycle; in every iteration but the last); each iteration ends by splitting communities that are not connected into
+their pieces; very small graphs run up to 4 replicas and keep the best (under 2^19 stored edges and 2^17 vertices:
+here at most osp_sample). Its refinement is greedy (each vertex's heaviest edge, a spanning forest).
+
+**A V-cycle in our CPU code** (`edits/vcycle_cpu.py`, experiment only: every level's graph kept; `ELD_VCYCLE` sweeps
+per level on the way down; off = 0.2.0's labels exactly):
+
+| V-cycle | r 2 mean | below rsc | r 0.5 mean | below rsc |
+|---|---|---|---|---|
+| off (0.2.0) | -0.0018 | 7 | +0.0014 | 3 |
+| 4 sweeps, not in the last iteration (as rsc) | -0.0008 | 6 | +0.0021 | 2 |
+| 2 / 8 sweeps | -0.0009 / -0.0007 | 6 / 6 | | |
+| 4 sweeps, also in the last iteration | -0.0006 | 6 | | |
+| 4 sweeps + refinement randomness 0 | -0.0010 | 6 | | |
+| 4 sweeps + 4 iterations | -0.0005 | 6 | | |
+
+The V-cycle closes about half the gap at r 2 and adds about as much at r 0.5; the lymph node stays 0.0017-0.0023
+below rsc and PBMC68k T cells 0.0004-0.0015 in every variant, so something else of rsc's counts there (not found).
+Cost, undisturbed runs only: heart r 2 2.1-2.2 s against 1.7 s, lymph node 0.57 against 0.48 s (4 threads, 20-25 %
+more); a clean timing needs an idle node.
+
+**Disconnected communities:** 0.2.0's deterministic labels had one community that is not connected in 2 of 42 runs
+(pbmc_cross r 2 seed 0: 129 cells in pieces of 66 and 63; heart r 0.5 seed 0: 863 cells, 507 and 356). Splitting
+them raises the modularity by 0.000003 and 0.000002: nothing for the score, but two groups of cells with no edge
+between them carry one label. Probably from aggregating on the local-moving partition when the refinement merged
+nothing (as igraph does), which keeps such a community as one vertex; not checked. No V-cycle run had one.
