@@ -24,6 +24,8 @@ wheels, so let pip choose versions that have:
 pip install --only-binary=:all: eca-leiden    # CentOS 7, CPython 3.11-3.13: numpy 2.2.6, scipy 1.16.3
 ```
 
+To pass CuPy matrices on CentOS 7, use CuPy 13 (`cupy-cuda12x<14`; 14's wheel needs a newer libstdc++ than its
+tag says) with a CUDA 12 toolkit's libraries on `LD_LIBRARY_PATH` and `CUDA_PATH` set; scipy input needs neither.
 Elsewhere build from source (below).
 
 The wheels hold the GPU part too: machine code for NVIDIA GPUs of compute capability 7.0 to 9.0 (V100, T4 and the

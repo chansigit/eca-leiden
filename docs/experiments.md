@@ -1757,5 +1757,8 @@ bad_array_new_length).
   0.992-1.015, median 1.004 (20 cases as above); deterministic labels identical in every case.
 - pip ranks manylinux_2_28 above manylinux_2_17 (48th against 59th of CPython 3.12's tags in the science image), so
   wherever glibc allows it keeps installing the release's wheel; the new wheels go into 0.2.1 as extra files.
-- On a GPU (V100) in the image the GPU tests on host input passed; CuPy input failed in CuPy's own import because pip
-  took a locally built CuPy 14.2.0 (tag linux_x86_64, GLIBCXX_3.4.21) from its cache.
+- GPUs, in the image (`gpu2014.sbatch`): the GPU tests on scipy input passed on an RTX 3090 and an L40S. CuPy input
+  failed in CuPy, not here: cupy-cuda12x 14.2.0's wheel is tagged manylinux2014 but needs GLIBCXX_3.4.21; 13.6.0
+  imports but needs the CUDA libraries (libcusparse.so.12) and CUDA_PATH. With 13.6.0, CUDA 12.8's lib64 on
+  LD_LIBRARY_PATH and CUDA_PATH set, on the L40S (job 54986241): 28 passed (CPU = GPU deterministic labels among
+  them), 2 skipped (igraph), then cKDTree fine. README says so for CentOS 7.
