@@ -1321,9 +1321,16 @@ __global__ void k_pieces(i32 n, const i64* ptr, const i32* idx, const W* w, cons
         ru = a < b ? a : b;  // the root u's tree reached (the smaller after a hook)
     }
 }
+// every vertex to its root, by reads only: halving here could write an ancestor read before another thread set that
+// vertex to its root, leaving it under a non-root (a piece of its own: 1 call in 4 on LiveJournal on the L40S); the
+// other threads only write roots meanwhile, so every read is an ancestor and the walk ends at the root
 __global__ void k_pieces_flat(i32 n, i32* par) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
-    if (u < n) par[u] = uf_find(par, u);
+    if (u >= n) return;
+    volatile i32* p = par;
+    i32 x = u;
+    for (i32 a; (a = p[x]) != x;) x = a;
+    p[u] = x;
 }
 __global__ void k_level_init(i32 n, const i32* com, const i64* kf, i64* K, i32* sz, unsigned char* aff) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-leiden"
-version = "0.2.1"
+version = "0.2.2"
 description = "Leiden clustering (modularity with a resolution parameter) in multithreaded C++ and on NVIDIA GPUs, with a deterministic mode: the same labels for a seed on any number of threads, any CPU and any GPU"
 readme = "README.md"
 requires-python = ">=3.9"

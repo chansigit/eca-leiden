@@ -1762,3 +1762,24 @@ bad_array_new_length).
   imports but needs the CUDA libraries (libcusparse.so.12) and CUDA_PATH. With 13.6.0, CUDA 12.8's lib64 on
   LD_LIBRARY_PATH and CUDA_PATH set, on the L40S (job 54986241): 28 passed (CPU = GPU deterministic labels among
   them), 2 skipped (igraph), then cKDTree fine. README says so for CentOS 7.
+
+## 59. 0.2.2: a race in the connected pieces (0.2.1): one vertex left under a non-root (`runs/eca-leiden-scale-20261206`: `det_rep.py`, `det-rep.sbatch` -> `det-rep-55019397.jsonl`; `pkg/src-dbg/leiden.cu` (`ELG_DBG=1`: order-free hashes after every step), `det-dbg.sbatch` -> `det-dbg-55020178.jsonl`, `det-dbg-55020178-1.err`; `pkg/v022rc` (0.2.1 + the fix alone), `det-rel.sbatch` -> `det-rel-55022314.jsonl`; `mem/check9.sh`)
+
+- Found on the L40S: the deterministic mode gave LiveJournal two label sets, 2,491 communities (Q 0.76773069) or
+  2,492 (Q 0.76773055), from one call to the next. On a dev A30 (MIG, 14 SMs) 24 of 24 calls gave the same.
+- Every level's counts (colours, sweeps, communities, rounds, parts, edges) were the same in both sets. A debug
+  build hashed each step's state (colour classes, communities and their totals after moving, refined parts, the new
+  rows and their weights, the final labels q, the pieces): 8 calls, all 181 hashes up to q the same, then the pieces
+  differ (1,317 communities into 2,491 or 2,492 pieces).
+- Cause: the last step of the union-find (section 55) sets every vertex to its root with the same find as the
+  hooking, path halving included. A thread reads x's parent p and grandparent gp, another thread sets x to its root,
+  then the first writes gp into x: x ends under a vertex that is not a root, and counts as a piece of its own. The
+  CPU's last step (an OpenMP loop with the same find) has the same window; no CPU run showed it.
+- Fix (GPU `k_pieces_flat`, CPU `pieces`): the last step only reads (the parents up to the root), then writes the
+  vertex's own entry; the other threads write only roots meanwhile, so every read is an ancestor and the walk ends at
+  the root. The hooking keeps its halving (writing back an older ancestor there loses nothing). A call the race did
+  not hit gets 0.2.1's labels.
+- Checks, on one L40S (`det-rel-55022314`), 0.2.1 against 0.2.1 + the fix, LiveJournal deterministic: 0.2.1's GPU
+  gave 2,492 in 1 of 12 calls, its CPU (8 threads) 10 of 10 right; with the fix 12 of 12 and 10 of 10, CPU and GPU
+  the same labels. Dev A30: the whole suite passes, deterministic labels on heart360, t1m and LiveJournal as before
+  (`mem/check9.sh`).

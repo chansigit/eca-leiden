@@ -259,6 +259,9 @@ mode's on 16 threads, for the same labels.
 The tables are 0.2.0's. 0.2.1 splits the communities into their connected pieces at the end of a call (above), which
 takes 1-3 % of a call on the CPU; on the L40S the fast mode takes 0-7 % more time than 0.2.0's (median 4 %; the
 parse-5M heart 24.5 against 22.9 ms at r 0.5), the deterministic mode 1-3 % (docs/experiments.md, section 55).
+0.2.2 fixes a race in the last step of that split: now and then (on an L40S 1 or 2 of 8-12 calls on LiveJournal,
+never seen on the CPU) one vertex was left as a community of its own; a call the race did not hit gets 0.2.1's
+labels (section 59).
 
 ## Build and test
 
@@ -276,7 +279,7 @@ The release wheels come from `tools/build-wheels.sh` (apptainer; CUDA_HOME names
 built once for all wheels of a kind in its manylinux image): `general` builds them in the manylinux_2_28 image for
 CPython 3.9 to 3.13; `manylinux2014` the same for glibc 2.17 in the manylinux2014 image, with conda-forge's GCC 14
 (micromamba) and libstdc++ linked in; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's
-compute image, its version marked with the commit (`0.2.1+g<commit>`).
+compute image, its version marked with the commit (`0.2.2+g<commit>`).
 
 The C++ core is compiled six times, for x86-64 (any 64-bit x86 CPU), x86-64-v3 (AVX2), AMD Zen 2, x86-64-v4
 (AVX-512), Intel Skylake-SP and AMD Zen 4, each with `-O3 -ffp-contract=off` and without `-ffast-math`; the newest

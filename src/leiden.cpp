@@ -1465,8 +1465,14 @@ void pieces(i32 n, const i64* ptr, const i32* idx, const W* w, const i32* q, i32
                     if (__atomic_compare_exchange_n(&par[a], &x, b, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
                 }
             }
+        // every vertex to its root by reads only (halving here could write back an ancestor read before another
+        // thread set that vertex to its root; the others only write roots meanwhile)
 #pragma omp for schedule(static)
-        for (i32 u = 0; u < n; ++u) st(par[u], find(u));
+        for (i32 u = 0; u < n; ++u) {
+            i32 x = u;
+            for (i32 a; (a = ld(par[x])) != x;) x = a;
+            st(par[u], x);
+        }
     }
 }
 
