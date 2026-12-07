@@ -15,8 +15,16 @@ searches over many resolutions).
 pip install eca-leiden
 ```
 
-PyPI has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9 to
-3.13; the GitHub releases carry the same wheels. Elsewhere build from source (below).
+PyPI has wheels for Linux on x86-64, CPython 3.9 to 3.13, for glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later)
+and, from 0.2.1, for glibc 2.17 (CentOS 7); the GitHub releases carry the same wheels. Both give the same labels at
+the same speed, and pip takes the first kind where glibc allows. On CentOS 7 the newest numpy and scipy have no
+wheels, so let pip choose versions that have:
+
+```bash
+pip install --only-binary=:all: eca-leiden    # CentOS 7, CPython 3.11-3.13: numpy 2.2.6, scipy 1.16.3
+```
+
+Elsewhere build from source (below).
 
 The wheels hold the GPU part too: machine code for NVIDIA GPUs of compute capability 7.0 to 9.0 (V100, T4 and the
 RTX 20 series, A100 and A30, the RTX 30 series, L40S and the RTX 40 series, H100) and PTX, which newer GPUs compile
@@ -263,9 +271,10 @@ builds for those only (PTX for the highest), which is quicker. Every build uses 
 uses `-ffp-contract=off`.
 
 The release wheels come from `tools/build-wheels.sh` (apptainer; CUDA_HOME names the CUDA toolkit for the GPU part,
-built once for all wheels in the manylinux_2_28 image): `general` builds them in the manylinux_2_28 image for
-CPython 3.9 to 3.13; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's compute image, its
-version marked with the commit (`0.2.1+g<commit>`).
+built once for all wheels of a kind in its manylinux image): `general` builds them in the manylinux_2_28 image for
+CPython 3.9 to 3.13; `manylinux2014` the same for glibc 2.17 in the manylinux2014 image, with conda-forge's GCC 14
+(micromamba) and libstdc++ linked in; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's
+compute image, its version marked with the commit (`0.2.1+g<commit>`).
 
 The C++ core is compiled six times, for x86-64 (any 64-bit x86 CPU), x86-64-v3 (AVX2), AMD Zen 2, x86-64-v4
 (AVX-512), Intel Skylake-SP and AMD Zen 4, each with `-O3 -ffp-contract=off` and without `-ffast-math`; the newest

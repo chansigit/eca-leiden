@@ -1665,3 +1665,97 @@ current GPU for the kernels' code (`cudaFuncGetAttributes`) when the library is 
 there) and before the first call on a Workspace, whose error now reads "GPU 0 has compute capability 6.1, this build
 has no code for it (the wheels: 7.0 and newer); use eca_leiden.leiden on the CPU". On the TITAN Xp: the GPU tests
 skipped, 16 passed, the CPU call fine.
+
+## 56. Divide and conquer: quality prototype, not pursued (`runs/eca-leiden-dc-20261206`: `dc_proto.py`, `dc_sum.py`, `dc.sbatch` -> `dc-*.jsonl`, `local-*.jsonl`, `notes.md`)
+
+2026-12-06, toward multi-GPU and very large graphs: split the graph into p parts, run Leiden on each part alone (cut
+edges dropped), aggregate the whole graph by the parts' communities, run Leiden on the aggregate; compare modularity
+with whole-graph Leiden (0.2.1 CPU fast mode, mean of seeds 0-2). Graphs: PBMC68k cross-sample, lymph node, parse-5M
+heart, Tahoe smoke (155,296 cells). The owner then made clear that the plan's "divide and conquer" means different
+strategies for graphs of different sizes, not cutting a graph; this line stopped here and only informs how a
+multi-GPU call should assign vertices to GPUs.
+
+- The split decides everything. A split along the communities of a whole-graph Leiden at r 0.05 (packed by edges)
+  cuts 0.0-0.8 % of the edge weight and stays within the seed spread (heart r 0.5-2: dQ -0.0037..+0.0015 against a
+  spread of 0.001-0.005; smoke -0.0003..+0.0001, spread 0.0001). Ranges of an RCM order cut 14-52 % (dQ
+  -0.008..-0.11), a random split 50-88 % (-0.015..-0.17), a median cut of the widest PC 26-42 % (-0.006..-0.034).
+- Each part needs the whole graph's null model (a self-loop of its cut weight per vertex, the resolution scaled by
+  the part's share of the weight); without it a part runs at an effectively higher resolution: heart r 2 dQ
+  -0.011..-0.018, with it -0.0015..-0.0037.
+- A cheap structure split (k-means into 1,024 cells on the PCs, coarse Leiden on the k-means cells' graph, packed)
+  cuts 0.6-1.0 % but loses dQ 0.0017-0.0031 on smoke (spread 0.0001), ten times the whole-graph split's loss;
+  k-means cells packed without the graph cut 23-41 %.
+- An igraph polish (2 iterations on the whole graph from the D&C labels) recovers everything, but it is a whole-graph
+  Leiden.
+
+Consequence: a split that keeps the quality costs a whole-graph pass. Contiguous row ranges of a graph in arbitrary
+cell order (rapids-singlecell #893's split) cut about (p-1)/p of the edges, so a multi-GPU call that exchanges
+boundary vertices every sweep wants a structure-aligned vertex order first.
+
+## 57. Where a GPU call spends its time, by level (`runs/eca-leiden-tiers-20261206`: `breakdown_gpu.py`, `gpu-l40s.sbatch` -> `gpu-l40s-54939416.log`, `gpu-quiet-54939416.jsonl`, `gpu-verbose-54939416.jsonl`)
+
+0.2.1 on an L40S, seven graphs (9,007-360,570 vertices), r 0.5 / 1 / 2, seed 0; quiet calls best of 3, the level
+split from `ECA_LEIDEN_VERBOSE` (which synchronises after every level). Level 0 is the input graph of the first
+iteration; "upper" is every other level of every iteration.
+
+| graph (vertices) | mode | r | call ms | level 0 ms | upper ms | upper share |
+|---|---|---|---|---|---|---|
+| osp sample (9,007) | fast | 0.5 | 4.5 | 1.3 | 2.7 | 67 % |
+| osp sample | det | 2 | 20.5 | 4.7 | 15.3 | 76 % |
+| PBMC68k cross (67,573) | fast | 1 | 11.8 | 3.3 | 7.5 | 69 % |
+| PBMC68k cross | det | 1 | 34.6 | 6.0 | 28.0 | 82 % |
+| Tahoe smoke (155,296) | fast | 1 | 14.7 | 6.0 | 7.9 | 57 % |
+| heart (360,570) | fast | 1 | 33.9 | 13.0 | 18.5 | 59 % |
+| heart | det | 1 | 82.6 | 17.2 | 63.3 | 79 % |
+
+Over all 42 cases the upper levels take 56-75 % of the fast mode's time and 67-86 % of the deterministic mode's.
+Three causes (heart r 1):
+
+- Level 1 is still large: 115,894 vertices (a third of the input) with 5.75 M of the 8.35 M edges, and it runs the
+  full 20 sweeps (fast 4.9 ms, deterministic 14.9 ms of which 13.0 move). Level 2 (30,212 vertices) also hits 20
+  sweeps. The CPU shows the same (level 1 0.22 s against level 0 0.33 s on 4 threads).
+- Dense middle levels in the deterministic mode: level 3 has 5,912 vertices and about a million edges (170 per
+  vertex); its colouring needs 59-122 colours per level, one launch per colour per sweep; levels 1-3 together 33 ms
+  against level 0's 8 ms of moves.
+- Twenty-odd tiny levels (hundreds of vertices or fewer) at 0.1-0.3 ms each, almost all launch latency.
+
+Fixed costs: input on the host instead of the device adds 0.4 ms (osp sample) to 14 ms (heart, 24.7 -> 38.8 ms);
+a cold Workspace adds 1.3-16 ms (a third of the call on the smallest graph); pieces + canonical 0.1-1.7 ms.
+
+Per-level strategies these point to (to be confirmed on the 1-100 M cell ladder): sweeps and tolerance by level size;
+a deterministic move for small dense levels that does not go through colours; tiny levels in one launch (one block,
+or a CUDA graph) or on the CPU. CPU breakdowns so far ran on a shared node (noise up to 2x) and will be redone on a
+dedicated one.
+
+## 58. Wheels for glibc 2.17 (CentOS 7) (`runs/eca-manylinux2014-20261206`: `build-leiden.sh`, `build2014.sh` -> `build2014b.log`, `ab.sbatch` -> `ab-54971750.jsonl`, `rel-0.2.1/` (`build.log`, `test2014.sh` -> `test2014.log`, `gpu2014.sbatch`), `ab2.sbatch` -> `ab2-54976012.jsonl`, `cmp_run.py`)
+
+Owner 2026-12-06, after a user on CentOS 7: wheels for glibc 2.17 next to the manylinux_2_28 ones, nothing else
+changed, no loss of speed. The 0.2.1 wheels already ask glibc for nothing newer than 2.17; what stops them is
+libstdc++ (GLIBCXX_3.4.21, CXXABI_1.3.9 against CentOS 7's 3.4.19 / 1.3.7: std::string, sized delete,
+bad_array_new_length).
+
+- Rejected: libstdc++ linked statically in the release image (manylinux_2_28, gcc-toolset-14). That libstdc++.a was
+  built for glibc 2.28: `getentropy` (GLIBC_2.25, pulled in through cow-string-inst.o -> random.o) and
+  `__cxa_thread_atexit_impl` (2.18, the GPU part's `thread_local std::string`); auditwheel gives manylinux_2_26 at best.
+- Rejected: the manylinux2014 image's own compiler, GCC 10.2: it does not know `-march=znver4` (one of the six CPU
+  builds).
+- Kept: the manylinux2014 image with a GCC 14 built for glibc 2.17, libstdc++ and libgcc static. A proof with
+  Sherlock's GCC 14.2.0 gave manylinux2014 at once, and on the AMD EPYC 9384X (Zen 4: the znver4 build) against
+  the release wheel, the same Python, alternating, five rounds: time ratio 0.986-1.023 over 1 / 16 threads x lymph
+  node, heart, Tahoe 1M x r 1, 2 x both modes; deterministic labels identical.
+- Trap (found by the eca-umap session, reproduced here): the static libstdc++'s STB_GNU_UNIQUE symbols were exported
+  (5 in `_core`, 106 in the GPU library) and merged with the system libstdc++ that scipy loads later: in the
+  manylinux2014 image `import eca_leiden; from scipy.spatial import cKDTree` died with free(): invalid pointer (rc
+  134); Sherlock's own Python 3.12 on the CentOS 7 host did not show it. `-Wl,--exclude-libs,ALL` (nvcc: `-Xlinker
+  --exclude-libs,ALL`): 0 UNIQUE symbols, both import orders fine.
+- The release recipe (`tools/build-wheels.sh manylinux2014`) takes conda-forge's GCC 14.4.0 with sysroot 2.17
+  (micromamba), as eca-deg does, so the build does not depend on Sherlock. 0.2.1's five (031acf1): every .so
+  GLIBC_2.17 at most, no libstdc++ needed, 0 UNIQUE; the ISA check as the release's. On glibc 2.17 (the image),
+  `pip install --only-binary=:all:` picks numpy 2.0.2 / scipy 1.13.1 (CPython 3.9), 2.2.6 / 1.15.3 (3.10), 2.2.6 /
+  1.16.3 (3.11-3.13); the suite passes on each (16 passed with igraph, GPU tests skipped), both import orders fine.
+  Against the release wheel on a Xeon Gold 5118 (the skx build), same Python, alternating, five rounds: time ratio
+  0.992-1.015, median 1.004 (20 cases as above); deterministic labels identical in every case.
+- pip ranks manylinux_2_28 above manylinux_2_17 (48th against 59th of CPython 3.12's tags in the science image), so
+  wherever glibc allows it keeps installing the release's wheel; the new wheels go into 0.2.1 as extra files.
+- On a GPU (V100) in the image the GPU tests on host input passed; CuPy input failed in CuPy's own import because pip
+  took a locally built CuPy 14.2.0 (tag linux_x86_64, GLIBCXX_3.4.21) from its cache.
