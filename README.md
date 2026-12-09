@@ -80,8 +80,31 @@ labels = gpu.leiden(
 ```
 
 The arguments are `eca_leiden.leiden`'s without `num_threads`, and `gpu.Workspace()` keeps a call's GPU memory for
-the next call as `eca_leiden.Workspace` does. It runs on the current CUDA device; graphs up to 2^30 vertices and 2^30
-edges.
+the next call as `eca_leiden.Workspace` does. It runs on the current CUDA device, on graphs up to 2^30 vertices and
+any number of edges: more than 2^31 edges, which CuPy's sparse matrices cannot hold, go in as the CSR arrays,
+`gpu.leiden((indptr, indices, data), ...)` (NumPy or CuPy; int64 indptr, rows sorted without duplicates).
+
+A call takes about 30 bytes per stored edge on the GPU besides its input. When the GPU runs out, the call goes again
+with less on it, and later calls of that size in the process start there: first the input leaves the GPU above level
+0 (copied back from pinned host memory when needed); then the input is read from host memory where it is, and the
+aggregate graphs that do not fit go there too. The labels are the same at every step; host memory is read over the
+bus (25 GB/s on an L40S against 740 GB/s for its own memory), so such a call is slower. Tahoe-100M's 95.6 million
+cells (2.4 billion stored edges, 29 GB of input) take 19-24 s per call on one H100 (80 GB, all on the GPU) and
+131-137 s on one L40S (48 GB, input and two aggregate graphs in host memory); the deterministic labels are the CPU's
+(415 s on 16 Sapphire Rapids cores).
+
+Several resolutions of one graph over several GPUs, each GPU with its own copy, taking the next resolution until
+none is left (deterministic: each resolution's labels are `gpu.leiden`'s):
+
+```python
+gpu.leiden_many(adata.obsp["connectivities"], [0.5, 1.0, 2.0], devices="all")   # {resolution: labels}
+```
+
+From C (no Python), the CPU build: `eca_leiden/libeca_leiden.so` and its header `eca_leiden/eca_leiden.h` are in the
+wheel. `eca_leiden_run(n, ptr, idx, w, resolution, n_iterations, seed, threads, deterministic, labels, err, errlen)`
+on a float32 CSR gives the labels `eca_leiden.leiden` gives with the same arguments, bit for bit, and checks the
+input first; `eca_leiden_quality` is `eca_leiden.quality`. libstdc++ is linked in and only the `eca_leiden_*`
+functions are exported; libgomp comes with the wheel (`eca_leiden.libs/`). The header states the contract.
 
 ## The algorithm
 
@@ -137,7 +160,9 @@ and 16 threads. On the seven graphs of the speed tables (r 0.5, 2 and 10, seeds 
 CPU's on a V100, an RTX 2080 Ti, an RTX 3090, an L40S and an H100, and so do all 240 runs of the quality table
 below (on the L40S). Another seed gives another partition of the same quality, as another igraph seed does. When
 `num_threads` equals the CPUs the process may run on, each thread is pinned to one CPU for the call (as eca-umap;
-`pin_threads=False` turns it off).
+`pin_threads=False` turns it off). With `OMP_PROC_BIND` set, loading OpenMP binds the loading thread to one CPU;
+`import eca_leiden` puts the process's CPU mask back as it found it, but cannot undo a library that loaded OpenMP
+before it (a numpy built on an OpenMP OpenBLAS, say): there, leave `OMP_PROC_BIND` unset.
 
 ## Quality
 
@@ -261,7 +286,12 @@ takes 1-3 % of a call on the CPU; on the L40S the fast mode takes 0-7 % more tim
 parse-5M heart 24.5 against 22.9 ms at r 0.5), the deterministic mode 1-3 % (docs/experiments.md, section 55).
 0.2.2 fixes a race in the last step of that split: now and then (on an L40S 1 or 2 of 8-12 calls on LiveJournal,
 never seen on the CPU) one vertex was left as a community of its own; a call the race did not hit gets 0.2.1's
-labels (section 59).
+labels (section 59). 0.3.0 adds a barrier the CPU's deterministic local moving lacked: a thread could still be
+summing a count the sweep had started rewriting, and the team hung once in the test suite (section 67); the labels
+do not change. The GPU code of 0.3.0 keeps less on the GPU (about 30 instead of 56 bytes per stored edge besides
+the input; sections 61 and 68) and is faster on large graphs: on the L40S the fast mode takes 0.31 instead of 0.43 s
+on t5m (5 million Tahoe cells), 0.87 instead of 1.14 s on t10m and 0.65 instead of 1.06 s on Orkut (sections 65
+and 68); the tables above are not redone.
 
 ## Build and test
 
@@ -279,7 +309,7 @@ The release wheels come from `tools/build-wheels.sh` (apptainer; CUDA_HOME names
 built once for all wheels of a kind in its manylinux image): `general` builds them in the manylinux_2_28 image for
 CPython 3.9 to 3.13; `manylinux2014` the same for glibc 2.17 in the manylinux2014 image, with conda-forge's GCC 14
 (micromamba) and libstdc++ linked in; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's
-compute image, its version marked with the commit (`0.2.2+g<commit>`).
+compute image, its version marked with the commit (`0.3.0+g<commit>`).
 
 The C++ core is compiled six times, for x86-64 (any 64-bit x86 CPU), x86-64-v3 (AVX2), AMD Zen 2, x86-64-v4
 (AVX-512), Intel Skylake-SP and AMD Zen 4, each with `-O3 -ffp-contract=off` and without `-ffast-math`; the newest

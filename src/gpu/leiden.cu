@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -39,6 +40,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <cooperative_groups.h>
@@ -75,14 +77,51 @@ int verbosity() {
     return v;
 }
 
+// GPUs whose double precision runs at 1/32 to 1/64 of their float rate (7.5, 8.6, 8.7, 8.9, 12.x: T4, A10, L40S, GeForce;
+// not 7.0, 8.0, 9.0, 10.0: V100, A100/A30, H100, B200): there some double operations are done in integers, the same
+// results either way; the fast mode's moving compares its gains in floats there (fast mode: no fixed result). Decided
+// per compiled architecture (PTX of a fast-FP64 architecture counts as fast); ELG_FORCE_SLOW_FP64 for tests.
+#if defined(ELG_FORCE_SLOW_FP64) || (defined(__CUDA_ARCH__) && !(__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 800 || \
+                                                                 __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
+#define ELG_SLOW_FP64 1
+#else
+#define ELG_SLOW_FP64 0
+#endif
+
 // ---- sizes ---------------------------------------------------------------------------------------------------------
 constexpr int WARPS = 8;              // warps per block in the warp kernels
-constexpr int WARP_DEG = 128;         // rows up to this many edges: one warp, table of up to 256 slots
-constexpr int WARP_CAP = 256;
+#ifndef ELG_WARP_DEG  // build-time knobs (tuning experiments): row lengths of the warp and block paths, resident blocks
+#define ELG_WARP_DEG 128
+#endif
+#ifndef ELG_BLOCK_DEG
+#define ELG_BLOCK_DEG 1024
+#endif
+#ifndef ELG_WARP_CAP  // table slots (a power of 2 above the row length: a row's table is the smallest power of 2 from
+#define ELG_WARP_CAP (2 * ELG_WARP_DEG)  // twice its length, capped here; ties go to the smallest community, so the
+#endif                                   // size never changes a result)
+#ifndef ELG_BLOCK_CAP
+#define ELG_BLOCK_CAP (2 * ELG_BLOCK_DEG)
+#endif
+#ifndef ELG_MIN_BLOCKS  // resident blocks per SM asked of ptxas for the move and refinement kernels: 6 on compute
+                        // capability 8.0 and 9.0 (A30 20-25 %, H100 7-10 % faster with the spills, docs/experiments.md
+                        // 62, 65), 1 elsewhere (the L40S lost 8-13 % at 6: more resident warps, more cycles per
+                        // instruction)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
+#define ELG_MIN_BLOCKS 6
+#else
+#define ELG_MIN_BLOCKS 1
+#endif
+#endif
+constexpr int WARP_DEG = ELG_WARP_DEG;  // rows up to this many edges: one warp, a table of up to WARP_CAP slots
+constexpr int WARP_CAP = ELG_WARP_CAP;
 constexpr int BLOCK_T = 256;          // threads per block in the block kernels
-constexpr int BLOCK_DEG = 1024;       // rows up to this many edges: one block, table of up to 2048 slots
-constexpr int BLOCK_CAP = 2048;
+constexpr int BLOCK_DEG = ELG_BLOCK_DEG;  // rows up to this many edges: one block, a table of up to BLOCK_CAP slots
+constexpr int BLOCK_CAP = ELG_BLOCK_CAP;
+static_assert(WARP_CAP > WARP_DEG && BLOCK_CAP > BLOCK_DEG && !(WARP_CAP & (WARP_CAP - 1)) &&
+                  !(BLOCK_CAP & (BLOCK_CAP - 1)) && WARP_CAP >= 64,
+              "a table needs a free slot (a look-up of a community the row lacks) and a power-of-2 size");
 constexpr int UPPER_SWEEPS = 20;      // as the CPU build
+constexpr long long LEAN_EDGES = 1ll << 26;  // input edges from which device memory is sized level by level
 constexpr int REFINE_ROUNDS = 32;     // cap on refinement rounds (each needs a move whose target stays)
 constexpr int REFINE_WAVES = 2;      // refinement rounds take turns between 2 random halves of the vertices
 constexpr double GUMBEL_CUT = 20.0;   // a choice this many theta below the best never wins: Gumbel noise lies in
@@ -137,6 +176,15 @@ __device__ inline void stv(T* p, T v) {
     *(volatile T*)p = v;
 }
 __device__ inline void add64(i64* p, i64 x) { atomicAdd((ull*)p, (ull)x); }
+// an int64 as a float in integer operations (its leading 24 bits, truncated): a 64-bit conversion instruction runs on
+// the FP64 pipe
+__device__ inline float i2f(i64 v) {
+    const u64 m = v < 0 ? (u64)0 - (u64)v : (u64)v;
+    if (!m) return 0.f;
+    const int z = __clzll((long long)m);
+    const u32 f = (u32)((m << z) >> 40);
+    return __uint_as_float(((u32)(v < 0) << 31) | ((u32)(190 - z) << 23) | (f & 0x7fffffu));
+}
 
 // lane-aggregated append of u to out (every lane of the warp calls it)
 __device__ inline void append(bool keep, i32 u, i32* out, ull* c) {
@@ -148,12 +196,37 @@ __device__ inline void append(bool keep, i32 u, i32* out, ull* c) {
     base = __shfl_sync(0xffffffffu, base, first);
     if (keep) out[base + __popc(b & ((1u << l) - 1))] = u;
 }
-struct G {  // row u: edges ptr[u] .. end[u]
+// row u: edges ptr[u] .. end[u]. W: the input's float or double weights, scaled to fixed point as they are read (the
+// CPU build's G::wt: the same integers, no copy of the input in fixed point), or an aggregate graph's int64.
+template <class W>
+struct G {
     i32 n;
     const i64* ptr;
     const i64* end;
     const i32* idx;
-    const i64* w;
+    const W* w;
+    double scale;  // 2^shift (the input)
+    int shift;
+    // (i64)((double)w[e] * scale); where doubles are slow in integer operations: the product is exact (a power of 2,
+    // below 2^61), so its integer part is the significand shifted by exponent + shift (three FP64-pipe instructions
+    // per edge read before, on the L40S 1/64 of the float rate). Weights are >= 0 (-0 gives 0): the input check.
+    __device__ i64 wt(i64 e) const {
+        if constexpr (std::is_same_v<W, i64>) {
+            return w[e];
+        } else if constexpr (!ELG_SLOW_FP64) {
+            return (i64)((double)w[e] * scale);
+        } else if constexpr (std::is_same_v<W, float>) {
+            const u32 b = __float_as_uint(w[e]), ex = (b >> 23) & 0xff;
+            const i64 m = ex ? (i64)((b & 0x7fffff) | 0x800000) : (i64)(b & 0x7fffff);
+            const int k = (ex ? (int)ex - 150 : -149) + shift;
+            return k >= 0 ? m << k : k > -64 ? m >> -k : 0;
+        } else {
+            const u64 b = (u64)__double_as_longlong(w[e]), ex = (b >> 52) & 0x7ff;
+            const i64 m = (i64)(ex ? (b & 0xfffffffffffffull) | (1ull << 52) : b & 0xfffffffffffffull);
+            const int k = (ex ? (int)ex - 1075 : -1074) + shift;
+            return k >= 0 ? m << k : k > -64 ? m >> -k : 0;
+        }
+    }
 };
 
 __device__ inline u32 hash32(i32 k) { return (u32)k * 2654435761u; }
@@ -178,6 +251,12 @@ struct Tab {
     }
 };
 
+// a double's order as a signed integer's (larger double, larger integer), -0 as +0; unord inverts it (-0 comes back +0)
+__device__ inline i64 ord(double g) {
+    const i64 b = __double_as_longlong(g);
+    return b >= 0 ? b : b == INT64_MIN ? 0 : b ^ INT64_MAX;
+}
+__device__ inline double unord(i64 k) { return __longlong_as_double(k >= 0 ? k : k ^ INT64_MAX); }
 // A group of threads working on one row: a warp or a block.
 struct WarpG {
     __device__ int rank() const { return threadIdx.x & 31; }
@@ -188,14 +267,34 @@ struct WarpG {
         return x;
     }
     __device__ int bcast(int x) const { return __shfl_sync(0xffffffffu, x, 0); }  // rank 0's x
-    // the largest g, ties by the smallest c; every rank gets it (and the winner's v)
+    // the largest g, ties by the smallest c; every rank gets it (and the winner's v). Compared as ordered integers
+    // (ord): a double comparison runs at 1/64 of the integer rate on the L40S; -0 counts as +0, as in a double
+    // comparison, and no g is NaN
     __device__ void best(double& g, i32& c) const {
-        i64 v = 0;
-        best(g, c, v);
-    }
-    __device__ void best(double& g, i32& c, i64& v) const {
+        i64 k = ord(g);
         for (int o = 16; o; o >>= 1) {
-            const double og = __shfl_xor_sync(0xffffffffu, g, o);
+            const i64 ok = __shfl_xor_sync(0xffffffffu, k, o);
+            const i32 oc = __shfl_xor_sync(0xffffffffu, c, o);
+            if (ok > k || (ok == k && oc < c)) {
+                k = ok;
+                c = oc;
+            }
+        }
+        g = unord(k);
+    }
+    __device__ void bestf(float& g, i32& c) const {
+        for (int o = 16; o; o >>= 1) {
+            const float og = __shfl_xor_sync(0xffffffffu, g, o);
+            const i32 oc = __shfl_xor_sync(0xffffffffu, c, o);
+            if (og > g || (og == g && oc < c)) {
+                g = og;
+                c = oc;
+            }
+        }
+    }
+    __device__ void bestf(float& g, i32& c, i64& v) const {
+        for (int o = 16; o; o >>= 1) {
+            const float og = __shfl_xor_sync(0xffffffffu, g, o);
             const i32 oc = __shfl_xor_sync(0xffffffffu, c, o);
             const i64 ov = __shfl_xor_sync(0xffffffffu, v, o);
             if (og > g || (og == g && oc < c)) {
@@ -204,6 +303,20 @@ struct WarpG {
                 v = ov;
             }
         }
+    }
+    __device__ void best(double& g, i32& c, i64& v) const {
+        i64 k = ord(g);
+        for (int o = 16; o; o >>= 1) {
+            const i64 ok = __shfl_xor_sync(0xffffffffu, k, o);
+            const i32 oc = __shfl_xor_sync(0xffffffffu, c, o);
+            const i64 ov = __shfl_xor_sync(0xffffffffu, v, o);
+            if (ok > k || (ok == k && oc < c)) {
+                k = ok;
+                c = oc;
+                v = ov;
+            }
+        }
+        g = unord(k);
     }
 };
 
@@ -278,8 +391,9 @@ struct BlockG {
 };
 
 // ---- local moving --------------------------------------------------------------------------------------------------
+template <class W>
 struct MoveArgs {
-    G g;
+    G<W> g;
     const i64* kf;
     i32* com;
     i64* K;
@@ -288,12 +402,89 @@ struct MoveArgs {
     double gf;
     i32* gkey;
     i64* gval;
+    const i64* goff;  // a long row's table at gkey + goff[u] (lean sizes), or nullptr: at 2 ptr[u]
+    float gff;        // gf as a float
 };
+
+// best_of for a row of at most 32 edges, one per lane: no table; the lanes of each community found by
+// __match_any_sync, the lowest of them sums their weights (sv: 32 slots of the warp's shared memory), so the sums, gains
+// and ties are best_of's. First the bound: no community gains more than all of u's weight outside d in one community
+// of total 0 (the gain below is rounded monotonically in the weight and the total), so when that is not positive u
+// stays without the sums (most vertices of a later iteration's first sweeps). F (the fast mode's moving) on a slow-FP64
+// GPU: gains in floats, bg not set (move_one checks the gain again in doubles when it commits).
+template <bool F, class W>
+__device__ void best_short(i64* sv, const MoveArgs<W>& a, i32 u, i32 d, i64 e0, i64 e1, i32& b, double& bg, i64& wb,
+                           i64& wd) {
+    const int lane = threadIdx.x & 31;
+    const i64 e = e0 + lane;
+    i32 c = -1;
+    i64 w = 0;
+    if (e < e1) {
+        const i32 v = a.g.idx[e];
+        if (v != u) {
+            c = ldv(a.com + v);
+            w = a.g.wt(e);
+        }
+    }
+    wd = WarpG().sum(c == d ? w : 0);
+    const bool in = c >= 0 && c != d;
+    const i64 wo = WarpG().sum(in ? w : 0);
+    const i64 ku = a.kf[u];
+    const i64 Kd = __shfl_sync(0xffffffffu, ldv(a.K + d), 0) - ku;  // one read for the warp: the bound's test is the warp's
+    bg = 0;
+    b = d;
+    wb = 0;
+    if constexpr (F && ELG_SLOW_FP64) {
+        const float gk = a.gff * i2f(ku);
+        if (i2f(wo - wd) - gk * i2f(0 - Kd) <= 0.f) return;
+        const unsigned grp = __match_any_sync(0xffffffffu, in ? c : -1);
+        sv[lane] = w;
+        __syncwarp();
+        float g = 0.f;
+        if (in && __ffs(grp) - 1 == lane) {
+            i64 x0 = 0;
+            for (unsigned m = grp; m; m &= m - 1) x0 += sv[__ffs(m) - 1];
+            const float x = i2f(x0 - wd) - gk * i2f(ldv(a.K + c) - Kd);
+            if (x > 0.f) {
+                g = x;
+                b = c;
+                wb = x0;
+            }
+        }
+        __syncwarp();
+        WarpG().bestf(g, b, wb);
+        return;
+    }
+    const double gk = a.gf * (double)ku;
+    if ((double)(wo - wd) - gk * (double)(0 - Kd) <= 0) return;
+    const unsigned grp = __match_any_sync(0xffffffffu, in ? c : -1);
+    sv[lane] = w;
+    __syncwarp();
+    if (in && __ffs(grp) - 1 == lane) {
+        i64 x0 = 0;
+        for (unsigned m = grp; m; m &= m - 1) x0 += sv[__ffs(m) - 1];
+        const double x = (double)(x0 - wd) - gk * (double)(ldv(a.K + c) - Kd);
+        if (x > 0) {
+            bg = x;
+            b = c;
+            wb = x0;
+        }
+    }
+    __syncwarp();  // sv read before the warp's next row writes it
+    WarpG().best(bg, b, wb);
+}
 
 // Best community b for u (in d) on the state as read now, as the CPU build's best(): gain bg, ties to the smaller
 // label, d unless some gain is > 0; u's weights to b (wb) and to the rest of d (wd). Every rank gets them.
-template <class Grp, bool P2>
-__device__ void best_of(Grp grp, Tab<P2> t, const MoveArgs& a, i32 u, i32 d, i32& b, double& bg, i64& wb, i64& wd) {
+template <bool F, class Grp, bool P2, class W>
+__device__ void best_of(Grp grp, Tab<P2> t, const MoveArgs<W>& a, i32 u, i32 d, i32& b, double& bg, i64& wb, i64& wd) {
+    if constexpr (std::is_same_v<Grp, WarpG>) {
+        const i64 e0 = a.g.ptr[u], e1 = a.g.end[u];
+        if (e1 - e0 <= 32) {
+            best_short<F>(t.val, a, u, d, e0, e1, b, bg, wb, wd);
+            return;
+        }
+    }
     const int r = grp.rank(), T = grp.count();
     for (u32 s = r; s < t.cap; s += T) {
         t.key[s] = -1;
@@ -302,24 +493,48 @@ __device__ void best_of(Grp grp, Tab<P2> t, const MoveArgs& a, i32 u, i32 d, i32
     grp.sync();
     const i64 e0 = a.g.ptr[u], e1 = a.g.end[u];
     wd = 0;
+    i64 wo = 0;  // u's weight outside d
     for (i64 e = e0 + r; e < e1; e += T) {
         const i32 v = a.g.idx[e];
         if (v == u) continue;
         const i32 c = ldv(a.com + v);
-        const i64 w = a.g.w[e];
+        const i64 w = a.g.wt(e);
         if (c == d)
             wd += w;
-        else
+        else {
             t.add(c, w);
+            wo += w;
+        }
     }
     grp.sync();
     wd = grp.sum(wd);
+    wo = grp.sum(wo);
     const i64 ku = a.kf[u];
     const i64 Kd = ldv(a.K + d) - ku;
-    const double gk = a.gf * (double)ku;
     bg = 0;
     b = d;
     wb = 0;
+    if constexpr (F && ELG_SLOW_FP64) {  // as below in floats (rows over 32 edges: one conversion to double per rank)
+        const float gk = a.gff * i2f(ku);
+        if (grp.bcast(r == 0 && i2f(wo - wd) - gk * i2f(0 - Kd) <= 0.f)) return;
+        float g = 0.f;
+        for (u32 s = r; s < t.cap; s += T) {
+            const i32 c = t.key[s];
+            if (c < 0) continue;
+            const float x = i2f(t.val[s] - wd) - gk * i2f(ldv(a.K + c) - Kd);
+            if (x > g || (x == g && x > 0.f && c < b)) {
+                g = x;
+                b = c;
+                wb = t.val[s];
+            }
+        }
+        double gd = g;
+        grp.best(gd, b, wb);
+        return;
+    }
+    const double gk = a.gf * (double)ku;
+    // best_short's bound, on rank 0's reading of d's total: no community can gain, so no look at the table
+    if (grp.bcast(r == 0 && (double)(wo - wd) - gk * (double)(0 - Kd) <= 0)) return;
     for (u32 s = r; s < t.cap; s += T) {
         const i32 c = t.key[s];
         if (c < 0) continue;
@@ -334,15 +549,15 @@ __device__ void best_of(Grp grp, Tab<P2> t, const MoveArgs& a, i32 u, i32 d, i32
 }
 
 // Best community for u on the state as read now; move there (fast mode). Returns 1 if moved; rank 0's gain in *gain.
-template <class Grp, bool P2>
-__device__ int move_one(Grp grp, Tab<P2> t, const MoveArgs& a, i32 u, i64* gain) {
+template <class Grp, bool P2, class W>
+__device__ int move_one(Grp grp, Tab<P2> t, const MoveArgs<W>& a, i32 u, i64* gain) {
     const int r = grp.rank(), T = grp.count();
     const i32 d = ldv(a.com + u);
     const i64 e0 = a.g.ptr[u], e1 = a.g.end[u];
     i32 b;
     double bg;
     i64 wb, wd;
-    best_of(grp, t, a, u, d, b, bg, wb, wd);
+    best_of<true>(grp, t, a, u, d, b, bg, wb, wd);
     if (b == d) return 0;
     const i64 ku = a.kf[u];
     const double gk = a.gf * (double)ku;
@@ -409,9 +624,9 @@ struct Tables {
         } b;
     };
 };
-__device__ inline u32 table_cap(i64 deg) {
+__device__ inline u32 table_cap(i64 deg, u32 most) {
     u32 cap = 32;
-    while (cap < 2 * deg) cap <<= 1;
+    while (cap < 2 * deg && cap < most) cap <<= 1;
     return cap;
 }
 __device__ inline i32 thread_id() { return (i32)(blockIdx.x * blockDim.x + threadIdx.x); }
@@ -424,7 +639,7 @@ __device__ inline i32 thread_id() { return (i32)(blockIdx.x * blockDim.x + threa
 struct MoveLoop {
     const i32* l[3];  // sweep 1: the level's rows by length
     const ull* c;     // their counts (device)
-    i32* buf[2];  // later sweeps: bin b at buf + b * n
+    i32* buf[2];  // later sweeps: bin b after the earlier bins' rows (room for the level's rows of the bin)
     i32 n;
     ull* cnt;
     double tol;
@@ -434,13 +649,16 @@ struct MoveLoop {
     int* np;      // out: communities
 };
 
-__global__ void __launch_bounds__(BLOCK_T) k_move_level(MoveArgs a, MoveLoop lp) {
+template <class W>
+__global__ void __launch_bounds__(BLOCK_T, ELG_MIN_BLOCKS) k_move_level(MoveArgs<W> a, MoveLoop lp) {
     cg::grid_group grid = cg::this_grid();
     __shared__ Tables tb;
     __shared__ BlockRed red;
     __shared__ ull bm, bgain;
     const i32* l[3] = {lp.l[0], lp.l[1], lp.l[2]};
     i32 c[3] = {(i32)lp.c[0], (i32)lp.c[1], (i32)lp.c[2]};
+    const size_t o[3] = {0, (size_t)c[0], (size_t)c[0] + c[1]};  // the bins' places in buf: a bin never outgrows
+                                                                 // its first list (every row of the level by length)
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const i32 n = lp.n;
     for (i32 u = thread_id(); u < n; u += gridDim.x * blockDim.x) lp.seen[u] = 0;
@@ -459,7 +677,7 @@ __global__ void __launch_bounds__(BLOCK_T) k_move_level(MoveArgs a, MoveLoop lp)
             }
             if (!__shfl_sync(0xffffffffu, go, 0)) continue;
             i64 gain = 0;
-            const Tab<true> t{tb.w.key[w], tb.w.val[w], table_cap(a.g.end[u] - a.g.ptr[u])};
+            const Tab<true> t{tb.w.key[w], tb.w.val[w], table_cap(a.g.end[u] - a.g.ptr[u], WARP_CAP)};
             if (move_one(WarpG(), t, a, u, &gain) && lane == 0) {
                 atomicAdd(&bm, 1ull);
                 atomicAdd(&bgain, (ull)gain);
@@ -470,7 +688,7 @@ __global__ void __launch_bounds__(BLOCK_T) k_move_level(MoveArgs a, MoveLoop lp)
             const i32 u = l[1][i];
             if (!claim_block(a.aff + u)) continue;
             i64 gain = 0;
-            const Tab<true> t{tb.b.key, tb.b.val, table_cap(a.g.end[u] - a.g.ptr[u])};
+            const Tab<true> t{tb.b.key, tb.b.val, table_cap(a.g.end[u] - a.g.ptr[u], BLOCK_CAP)};
             if (move_one(BlockG{&red}, t, a, u, &gain) && threadIdx.x == 0) {
                 bm += 1;
                 bgain += (ull)gain;
@@ -481,7 +699,8 @@ __global__ void __launch_bounds__(BLOCK_T) k_move_level(MoveArgs a, MoveLoop lp)
             if (!claim_block(a.aff + u)) continue;
             const i64 e0 = a.g.ptr[u], deg = a.g.end[u] - e0;
             i64 gain = 0;
-            const Tab<false> t{a.gkey + 2 * e0, a.gval + 2 * e0, (u32)(2 * deg)};
+            const i64 tb = a.goff ? a.goff[u] : 2 * e0;
+            const Tab<false> t{a.gkey + tb, a.gval + tb, (u32)(2 * deg)};
             if (move_one(BlockG{&red}, t, a, u, &gain) && threadIdx.x == 0) {
                 bm += 1;
                 bgain += (ull)gain;
@@ -501,12 +720,12 @@ __global__ void __launch_bounds__(BLOCK_T) k_move_level(MoveArgs a, MoveLoop lp)
                 const i64 d = a.g.end[u] - a.g.ptr[u];
                 j = d <= WARP_DEG ? 0 : d <= BLOCK_DEG ? 1 : 2;
             }
-            for (int k = 0; k < 3; ++k) append(j == k, u, nx + (size_t)k * n, acc + 2 + k);
+            for (int k = 0; k < 3; ++k) append(j == k, u, nx + o[k], acc + 2 + k);
         }
         grid.sync();
         const i64 moved = (i64)ldv(acc), gsum = (i64)ldv(acc + 1);
         for (int k = 0; k < 3; ++k) {
-            l[k] = nx + (size_t)k * n;
+            l[k] = nx + o[k];
             c[k] = (i32)ldv(acc + 2 + k);
         }
         ++sw;
@@ -531,7 +750,8 @@ struct ColOut {
     i32* col;
     int* ncol;
 };
-__global__ void __launch_bounds__(BLOCK_T) k_colour(G g, ColOut o) {
+template <class Wt>
+__global__ void __launch_bounds__(BLOCK_T) k_colour(G<Wt> g, ColOut o) {
     __shared__ u32 bits[WARPS][32];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const i32 W = (i32)gridDim.x * WARPS;
@@ -576,7 +796,8 @@ __global__ void k_class_rank(const int* ncol, u64 key, i32* rank) {
     }
 }
 // cls: colour -> its class's rank; key: 3 rank + row-length bin, val: the vertex
-__global__ void k_det_keys(G g, const i32* rank, i32* cls, i32* key, i32* val) {
+template <class W>
+__global__ void k_det_keys(G<W> g, const i32* rank, i32* cls, i32* key, i32* val) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
     if (u >= g.n) return;
     const i32 c = rank[cls[u]];
@@ -635,14 +856,14 @@ struct DetLoop {
 // u's best community on the state before its class q (a.K: the copy the class reads); if not its own, u moves: its
 // neighbours outside the new community flagged and their classes stamped, its weight moved in kw (the other copy), the
 // move kept for the next class (tgt, frm), counted in bm and bgain (rank 0)
-template <class Grp, bool P2>
-__device__ void decide_apply(Grp grp, Tab<P2> t, const MoveArgs& a, i64* kw, const DetLoop& lp, i32 u, int q, int sw,
+template <class Grp, bool P2, class W>
+__device__ void decide_apply(Grp grp, Tab<P2> t, const MoveArgs<W>& a, i64* kw, const DetLoop& lp, i32 u, int q, int sw,
                              ull* bm, ull* bgain) {
     const i32 d = a.com[u];
     i32 b;
     double bg;
     i64 wb, wd;
-    best_of(grp, t, a, u, d, b, bg, wb, wd);
+    best_of<false>(grp, t, a, u, d, b, bg, wb, wd);
     if (b == d) return;
     const int r = grp.rank(), T = grp.count();
     for (i64 e = a.g.ptr[u] + r; e < a.g.end[u]; e += T) {
@@ -679,7 +900,8 @@ __device__ void replay(const DetLoop& lp, const i64* kf, i64* k, int q) {
     }
 }
 
-__global__ void __launch_bounds__(BLOCK_T) k_move_det(MoveArgs a, DetLoop lp) {
+template <class W>
+__global__ void __launch_bounds__(BLOCK_T, ELG_MIN_BLOCKS) k_move_det(MoveArgs<W> a, DetLoop lp) {
     cg::grid_group grid = cg::this_grid();
     auto gsync = [&] {  // one block: its own barrier
         if (gridDim.x == 1)
@@ -710,7 +932,7 @@ __global__ void __launch_bounds__(BLOCK_T) k_move_det(MoveArgs a, DetLoop lp) {
         int k = 0, qp = -1;  // classes run in this sweep, the last of them
         for (int q = 0; q < nc; ++q) {
             if (ldv(lp.cflag + q) < sw) continue;
-            MoveArgs ar = a;
+            MoveArgs<W> ar = a;
             ar.K = kb[k & 1];
             i64* const kw = kb[(k + 1) & 1];
             const i32 c0 = lp.cs[3 * q], c1 = lp.cs[3 * q + 1], c2 = lp.cs[3 * q + 2], c3 = lp.cs[3 * q + 3];
@@ -722,21 +944,22 @@ __global__ void __launch_bounds__(BLOCK_T) k_move_det(MoveArgs a, DetLoop lp) {
                     if (go) a.aff[u] = 0;
                 }
                 if (!__shfl_sync(0xffffffffu, go, 0)) continue;
-                const Tab<true> t{tb.w.key[w], tb.w.val[w], table_cap(a.g.end[u] - a.g.ptr[u])};
+                const Tab<true> t{tb.w.key[w], tb.w.val[w], table_cap(a.g.end[u] - a.g.ptr[u], WARP_CAP)};
                 decide_apply(WarpG(), t, ar, kw, lp, u, q, sw, &bm, &bgain);
             }
             __syncthreads();
             for (i32 i = c1 + blockIdx.x; i < c2; i += nb) {
                 const i32 u = lp.order[i];
                 if (!claim_block(a.aff + u)) continue;
-                const Tab<true> t{tb.b.key, tb.b.val, table_cap(a.g.end[u] - a.g.ptr[u])};
+                const Tab<true> t{tb.b.key, tb.b.val, table_cap(a.g.end[u] - a.g.ptr[u], BLOCK_CAP)};
                 decide_apply(BlockG{&red}, t, ar, kw, lp, u, q, sw, &bm, &bgain);
             }
             for (i32 i = c2 + blockIdx.x; i < c3; i += nb) {
                 const i32 u = lp.order[i];
                 if (!claim_block(a.aff + u)) continue;
                 const i64 e0 = a.g.ptr[u], deg = a.g.end[u] - e0;
-                const Tab<false> t{a.gkey + 2 * e0, a.gval + 2 * e0, (u32)(2 * deg)};
+                const i64 tb = a.goff ? a.goff[u] : 2 * e0;
+                const Tab<false> t{a.gkey + tb, a.gval + tb, (u32)(2 * deg)};
                 decide_apply(BlockG{&red}, t, ar, kw, lp, u, q, sw, &bm, &bgain);
             }
             if (qp >= 0) replay(lp, a.kf, kw, qp);  // nothing reads kw during the class
@@ -768,8 +991,9 @@ __global__ void __launch_bounds__(BLOCK_T) k_move_det(MoveArgs a, DetLoop lp) {
 }
 
 // ---- refinement ----------------------------------------------------------------------------------------------------
+template <class W>
 struct RefArgs {
-    G g;
+    G<W> g;
     const i64* kf;
     const i32* P;
     const i64* K;  // community totals (of P)
@@ -784,20 +1008,72 @@ struct RefArgs {
     unsigned char* act;  // still to decide
     i32* tgt;      // chosen part, -1: none
     i64* wtr;      // weight to the chosen part
-    double gf, theta;
+    double gf, theta, inv;  // inv: 1 / theta from the host (a double division per decision costs on the L40S)
     u64 key;
     i32* gkey;
     i64* gval;
+    const i64* goff;  // as MoveArgs
+    float gff, invf;  // gf and inv as floats (the fast mode's refinement on a slow-FP64 GPU: kw holds floats)
 };
 
 // part p's kw (its community's total St): the well-connectedness test of the CPU build
-__device__ inline double part_kw(const RefArgs& a, i64 St, i32 p) {
+template <class W>
+__device__ inline double part_kw(const RefArgs<W>& a, i64 St, i32 p) {
     const i64 kr = a.Kr[p];
     return (double)a.cext[p] < a.gf * (double)kr * (double)(St - kr) ? -1.0 : (double)kr;
 }
+// The refinement's arithmetic R: double (as the CPU build), or float for the fast mode on a slow-FP64 GPU (kw then
+// holds floats in the same array)
+template <class R>
+struct Ar;
+template <>
+struct Ar<double> {
+    template <class W>
+    static __device__ double kw(const RefArgs<W>& a, i32 p) { return a.kw[p]; }
+    template <class W>
+    static __device__ void set_kw(const RefArgs<W>& a, i64 St, i32 p) { a.kw[p] = part_kw(a, St, p); }
+    static __device__ double cv(i64 x) { return (double)x; }
+    template <class W>
+    static __device__ double gf(const RefArgs<W>& a) { return a.gf; }
+    template <class W>
+    static __device__ double inv(const RefArgs<W>& a) { return a.inv; }
+    template <class W>
+    static __device__ bool rnd(const RefArgs<W>& a) { return a.theta > 0; }
+};
+template <>
+struct Ar<float> {
+    template <class W>
+    static __device__ float kw(const RefArgs<W>& a, i32 p) { return ((const float*)a.kw)[p]; }
+    template <class W>
+    static __device__ void set_kw(const RefArgs<W>& a, i64 St, i32 p) {
+        const i64 kr = a.Kr[p];
+        ((float*)a.kw)[p] = i2f(a.cext[p]) < a.gff * i2f(kr) * i2f(St - kr) ? -1.f : i2f(kr);
+    }
+    static __device__ float cv(i64 x) { return i2f(x); }
+    template <class W>
+    static __device__ float gf(const RefArgs<W>& a) { return a.gff; }
+    template <class W>
+    static __device__ float inv(const RefArgs<W>& a) { return a.invf; }
+    template <class W>
+    static __device__ bool rnd(const RefArgs<W>& a) { return a.invf > 0.f; }
+};
+// the arithmetic for a mode: float only for the fast mode where doubles are slow
+template <bool F>
+using RefR = std::conditional_t<F && ELG_SLOW_FP64, float, double>;
+// a group's best (g, c) in R: a warp in floats directly, a block through its double reduction (exact both ways)
+template <class Grp>
+__device__ inline void best_r(Grp grp, double& g, i32& c) { grp.best(g, c); }
+__device__ inline void best_r(WarpG grp, float& g, i32& c) { grp.bestf(g, c); }
+template <class Grp>
+__device__ inline void best_r(Grp grp, float& g, i32& c) {
+    double d = g;
+    grp.best(d, c);
+    g = (float)d;
+}
 
 // R = u, Kr = k_u, size 1, cext = weight to the rest of u's community, kw; one warp per vertex
-__global__ void k_refine_init(RefArgs a, i32 n) {
+template <bool F, class W>
+__global__ void k_refine_init(RefArgs<W> a, i32 n) {
     const i32 u = (i32)((blockIdx.x * (u64)blockDim.x + threadIdx.x) >> 5);
     if (u >= n) return;
     const int l = threadIdx.x & 31;
@@ -805,7 +1081,7 @@ __global__ void k_refine_init(RefArgs a, i32 n) {
     i64 s = 0;
     for (i64 e = a.g.ptr[u] + l; e < a.g.end[u]; e += 32) {
         const i32 v = a.g.idx[e];
-        if (v != u && a.P[v] == c) s += a.g.w[e];
+        if (v != u && a.P[v] == c) s += a.g.wt(e);
     }
     s = WarpG().sum(s);
     if (l == 0) {
@@ -816,18 +1092,93 @@ __global__ void k_refine_init(RefArgs a, i32 n) {
         a.cext[u] = s;
         a.act[u] = 1;
         a.tgt[u] = -1;
-        a.kw[u] = part_kw(a, a.K[c], u);
+        Ar<RefR<F>>::set_kw(a, a.K[c], u);
     }
 }
 
-template <class Grp, bool P2>
-__device__ int decide_one(Grp grp, Tab<P2> t, const RefArgs& a, i32 u, u64 key) {
+// decide_one's choice for a row of at most 32 edges, one per lane: the lanes of each part found by __match_any_sync,
+// the lowest of them sums their weights (sv: 32 slots of the warp's shared memory) and holds the part's candidacy, so
+// the sums, gains, draws and ties are decide_one's
+template <class R, class W>
+__device__ int decide_short(i64* sv, const RefArgs<W>& a, i32 u, u64 key, i64 e0, i64 e1) {
+    const int lane = threadIdx.x & 31;
+    const i32 c = a.P[u];
+    const i64 e = e0 + lane;
+    i32 p = -1;
+    i64 w = 0;
+    if (e < e1) {
+        const i32 v = a.g.idx[e];
+        const int2 q = a.pr[v];
+        if (v != u && q.x == c) {
+            p = q.y;
+            w = a.g.wt(e);
+        }
+    }
+    const unsigned grp = __match_any_sync(0xffffffffu, p);
+    sv[lane] = w;
+    __syncwarp();
+    const bool lead = p >= 0 && __ffs(grp) - 1 == lane;
+    i64 x0 = 0;
+    if (lead)
+        for (unsigned m = grp; m; m &= m - 1) x0 += sv[__ffs(m) - 1];
+    __syncwarp();  // sv read before the warp's next row writes it
+    const R gk = Ar<R>::gf(a) * Ar<R>::cv(a.kf[u]);
+    R x = -1;
+    bool cand = false;  // this lane's part: a choice with gain >= 0
+    if (lead && p != u) {
+        const R kr = Ar<R>::kw(a, p);
+        if (kr >= 0) {
+            x = Ar<R>::cv(x0) - gk * kr;
+            cand = x >= 0;
+        }
+    }
+    R top = cand ? x : R(-1);  // the best gain >= 0 (-1: none)
+    i32 pick = cand ? p : u;
+    best_r(WarpG(), top, pick);
+    const bool any = top >= 0;
+    if (top <= 0) pick = u;
+    const R inv = Ar<R>::inv(a);
+    if (Ar<R>::rnd(a) && any && inv < INFINITY) {
+        R bs = -INFINITY;
+        i32 bp = INT_MAX;
+        if (lane == 0 && -top * inv > -R(GUMBEL_CUT)) {
+            bs = -top * inv + (R)gumbel(key, u, u);
+            bp = u;
+        }
+        if (cand) {
+            const R z = (x - top) * inv;
+            if (z > -R(GUMBEL_CUT)) {
+                const R sc = z + (R)gumbel(key, u, p);
+                if (sc > bs || (sc == bs && p < bp)) {
+                    bs = sc;
+                    bp = p;
+                }
+            }
+        }
+        best_r(WarpG(), bs, bp);
+        if (bp != INT_MAX) pick = bp;
+    }
+    if (pick == u) {
+        if (lane == 0) a.act[u] = 0;
+        return 0;
+    }
+    if (lead && p == pick) a.wtr[u] = x0;
+    if (lane == 0) a.tgt[u] = pick;
+    return 1;
+}
+
+template <class R, class Grp, bool P2, class W>
+__device__ int decide_one(Grp grp, Tab<P2> t, const RefArgs<W>& a, i32 u, u64 key) {
     const int r = grp.rank(), T = grp.count();
     const i32 c = a.P[u];
     const i64 ku = a.kf[u];
-    if (a.kw[u] < 0) {  // u (a singleton) not well connected
+    if (Ar<R>::kw(a, u) < 0) {  // u (a singleton) not well connected
         if (r == 0) a.act[u] = 0;
         return 0;
+    }
+    if constexpr (std::is_same_v<Grp, WarpG>) {
+        const i64 e0 = a.g.ptr[u], e1 = a.g.end[u];
+        if (e1 - e0 <= 32) return decide_short<R>(t.val, a, u, key, e0, e1);
     }
     for (u32 s = r; s < t.cap; s += T) {
         t.key[s] = -1;
@@ -837,53 +1188,53 @@ __device__ int decide_one(Grp grp, Tab<P2> t, const RefArgs& a, i32 u, u64 key) 
     for (i64 e = a.g.ptr[u] + r; e < a.g.end[u]; e += T) {
         const i32 v = a.g.idx[e];
         const int2 q = a.pr[v];
-        if (v != u && q.x == c) t.add(q.y, a.g.w[e]);
+        if (v != u && q.x == c) t.add(q.y, a.g.wt(e));
     }
     grp.sync();
-    const double gk = a.gf * (double)ku;
-    double top = -1;  // the best gain >= 0 (-1: no part with gain >= 0)
+    const R gk = Ar<R>::gf(a) * Ar<R>::cv(ku);
+    R top = -1;  // the best gain >= 0 (-1: no part with gain >= 0)
     i32 pick = u;
     for (u32 s = r; s < t.cap; s += T) {
         const i32 p = t.key[s];
         if (p < 0 || p == u) continue;
-        const double kr = a.kw[p];
+        const R kr = Ar<R>::kw(a, p);
         if (kr < 0) continue;  // part not well connected
-        const double x = (double)t.val[s] - gk * kr;
+        const R x = Ar<R>::cv(t.val[s]) - gk * kr;
         if (x < 0) continue;
         if (x > top || (x == top && p < pick)) {
             top = x;
             pick = p;
         }
     }
-    grp.best(top, pick);
+    best_r(grp, top, pick);
     const bool any = top >= 0;
     if (top <= 0) pick = u;  // without randomness only a positive gain moves u
-    const double inv = 1.0 / a.theta;
+    const R inv = Ar<R>::inv(a);
     // P(p) ~ exp(gain / theta) over the parts with gain >= 0 and staying (gain 0), as the CPU build, whenever there is
     // such a part; theta so small that 1 / theta overflows: the best part (else 0 * inf)
-    if (a.theta > 0 && any && inv < INFINITY) {
-        double bs = -INFINITY;
+    if (Ar<R>::rnd(a) && any && inv < INFINITY) {
+        R bs = -INFINITY;
         i32 bp = INT_MAX;
-        if (r == 0 && -top * inv > -GUMBEL_CUT) {
-            bs = -top * inv + (double)gumbel(key, u, u);
+        if (r == 0 && -top * inv > -R(GUMBEL_CUT)) {
+            bs = -top * inv + (R)gumbel(key, u, u);
             bp = u;
         }
         for (u32 s = r; s < t.cap; s += T) {
             const i32 p = t.key[s];
             if (p < 0 || p == u) continue;
-            const double kr = a.kw[p];
+            const R kr = Ar<R>::kw(a, p);
             if (kr < 0) continue;
-            const double x = (double)t.val[s] - gk * kr;
+            const R x = Ar<R>::cv(t.val[s]) - gk * kr;
             if (x < 0) continue;
-            const double z = (x - top) * inv;
-            if (z <= -GUMBEL_CUT) continue;
-            const double sc = z + (double)gumbel(key, u, p);
+            const R z = (x - top) * inv;
+            if (z <= -R(GUMBEL_CUT)) continue;
+            const R sc = z + (R)gumbel(key, u, p);
             if (sc > bs || (sc == bs && p < bp)) {
                 bs = sc;
                 bp = p;
             }
         }
-        grp.best(bs, bp);
+        best_r(grp, bs, bp);
         if (bp != INT_MAX) pick = bp;
     }
     if (pick == u) {
@@ -896,10 +1247,12 @@ __device__ int decide_one(Grp grp, Tab<P2> t, const RefArgs& a, i32 u, u64 key) 
     return 1;
 }
 
-__device__ inline int deciding(const RefArgs& a, i32 u) {
+template <class W>
+__device__ inline int deciding(const RefArgs<W>& a, i32 u) {
     return a.act[u] && a.size[u] == 1 && a.R[u] == u;
 }
-__device__ int deciding_block(const RefArgs& a, i32 u) { return __syncthreads_or(threadIdx.x == 0 && deciding(a, u)); }
+template <class W>
+__device__ int deciding_block(const RefArgs<W>& a, i32 u) { return __syncthreads_or(threadIdx.x == 0 && deciding(a, u)); }
 
 // u moves unless it is the smaller end of a pair that chose each other
 __device__ inline bool moving(const i32* tgt, i32 u) {
@@ -910,14 +1263,15 @@ __device__ inline bool moving(const i32* tgt, i32 u) {
 __device__ inline bool accepted(const i32* tgt, i32 u) { return moving(tgt, u) && !moving(tgt, tgt[u]); }
 // u's accepted move (one warp; every lane reads the same targets): edges to others joining the same part this round
 // turn internal too
-__device__ int apply_one(const RefArgs& a, i32 u) {
+template <class W>
+__device__ int apply_one(const RefArgs<W>& a, i32 u) {
     if (!accepted(a.tgt, u)) return 0;
     const int l = threadIdx.x & 31;
     const i32 p = a.tgt[u];
     i64 co = 0;
     for (i64 e = a.g.ptr[u] + l; e < a.g.end[u]; e += 32) {
         const i32 v = a.g.idx[e];
-        if (v != u && a.tgt[v] == p && accepted(a.tgt, v)) co += a.g.w[e];
+        if (v != u && a.tgt[v] == p && accepted(a.tgt, v)) co += a.g.wt(e);
     }
     co = WarpG().sum(co);
     if (l == 0) {
@@ -936,7 +1290,7 @@ __device__ int apply_one(const RefArgs& a, i32 u) {
 
 // The refinement rounds of one level (cooperative launch). Rows by length and wave (W waves, the wave from wkey and the
 // vertex): round t lets wave t % W decide; list k = bin * W + wave alternates between buf[0] and buf[1] at slot k
-// (stride n). A round: decide, barrier, apply the accepted moves, barrier, clear the deciders' targets and keep the
+// (bins in turn, each with room for its W waves of the level's rows of the bin: a list only shrinks). A round: decide, barrier, apply the accepted moves, barrier, clear the deciders' targets and keep the
 // still-free ones for the wave's next turn (a set that only shrinks: a vertex that moved, stayed or was joined never
 // decides again), barrier. Stops when W rounds in a row moved nothing. Counters as k_move_level's; the first
 // binning's counts after them (cnt + 24). Returns at once when the communities are the vertices (np == n).
@@ -952,7 +1306,9 @@ struct RefLoop {
     int* rounds;  // out
 };
 
-__global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp) {
+template <bool F, class Wt>
+__global__ void __launch_bounds__(BLOCK_T, ELG_MIN_BLOCKS) k_refine_level(RefArgs<Wt> a, RefLoop lp) {
+    using R = RefR<F>;
     cg::grid_group grid = cg::this_grid();
     __shared__ Tables tb;
     __shared__ BlockRed red;
@@ -960,9 +1316,16 @@ __global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp)
     __shared__ const i32* rl[24];
     __shared__ i32 rc[24];
     __shared__ u32 rb;  // bit k: list k's next goes to buf[1]
+    __shared__ size_t ro[24];  // list k's place in buf[0] and buf[1]
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const u32 W = lp.W;
     const i32 n = lp.n;
+    if (threadIdx.x < 3 * W) {
+        const u32 b = threadIdx.x / W, v = threadIdx.x % W;
+        const size_t cb = lp.c[b], ob = b == 0 ? 0 : b == 1 ? lp.c[0] : lp.c[0] + lp.c[1];
+        ro[threadIdx.x] = W * ob + v * cb;
+    }
+    __syncthreads();
     if (*lp.np == n) {
         if (blockIdx.x == 0 && threadIdx.x == 0) *lp.rounds = 0;
         return;
@@ -982,11 +1345,11 @@ __global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp)
                 const i64 d = a.g.end[u] - a.g.ptr[u];
                 j = (d <= WARP_DEG ? 0 : d <= BLOCK_DEG ? 1 : 2) * (int)W + (int)(mix(lp.wkey ^ (u64)u) % W);
             }
-            for (int k = 0; k < 3 * (int)W; ++k) append(j == k, u, lp.buf[0] + (size_t)k * n, c0 + k);
+            for (int k = 0; k < 3 * (int)W; ++k) append(j == k, u, lp.buf[0] + ro[k], c0 + k);
         }
         grid.sync();
         if (threadIdx.x < 3 * W) {
-            rl[threadIdx.x] = lp.buf[0] + (size_t)threadIdx.x * n;
+            rl[threadIdx.x] = lp.buf[0] + ro[threadIdx.x];
             rc[threadIdx.x] = (i32)ldv(c0 + threadIdx.x);
         }
         if (threadIdx.x == 0) rb = (1u << (3 * W)) - 1;
@@ -1012,23 +1375,24 @@ __global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp)
                 int go = 0;
                 if (lane == 0) go = deciding(a, u);
                 if (!__shfl_sync(0xffffffffu, go, 0)) continue;
-                const Tab<true> tt{tb.w.key[w], tb.w.val[w], table_cap(a.g.end[u] - a.g.ptr[u])};
-                if (decide_one(WarpG(), tt, a, u, rkey) && lane == 0) atomicAdd(&bm, 1ull);
+                const Tab<true> tt{tb.w.key[w], tb.w.val[w], table_cap(a.g.end[u] - a.g.ptr[u], WARP_CAP)};
+                if (decide_one<R>(WarpG(), tt, a, u, rkey) && lane == 0) atomicAdd(&bm, 1ull);
             }
         }
         __syncthreads();
         for (i32 i = blockIdx.x; i < rc[ks[1]]; i += gridDim.x) {
             const i32 u = rl[ks[1]][i];
             if (!deciding_block(a, u)) continue;
-            const Tab<true> tt{tb.b.key, tb.b.val, table_cap(a.g.end[u] - a.g.ptr[u])};
-            if (decide_one(BlockG{&red}, tt, a, u, rkey) && threadIdx.x == 0) bm += 1;
+            const Tab<true> tt{tb.b.key, tb.b.val, table_cap(a.g.end[u] - a.g.ptr[u], BLOCK_CAP)};
+            if (decide_one<R>(BlockG{&red}, tt, a, u, rkey) && threadIdx.x == 0) bm += 1;
         }
         for (i32 i = blockIdx.x; i < rc[ks[2]]; i += gridDim.x) {
             const i32 u = rl[ks[2]][i];
             if (!deciding_block(a, u)) continue;
             const i64 e0 = a.g.ptr[u], deg = a.g.end[u] - e0;
-            const Tab<false> tt{a.gkey + 2 * e0, a.gval + 2 * e0, (u32)(2 * deg)};
-            if (decide_one(BlockG{&red}, tt, a, u, rkey) && threadIdx.x == 0) bm += 1;
+            const i64 tb = a.goff ? a.goff[u] : 2 * e0;
+            const Tab<false> tt{a.gkey + tb, a.gval + tb, (u32)(2 * deg)};
+            if (decide_one<R>(BlockG{&red}, tt, a, u, rkey) && threadIdx.x == 0) bm += 1;
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -1050,7 +1414,7 @@ __global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp)
             const u32 k = ks[b];
             const i32* in = rl[k];
             const i32 cnt = rc[k];
-            i32* out = lp.buf[(rb >> k) & 1] + (size_t)k * n;
+            i32* out = lp.buf[(rb >> k) & 1] + ro[k];
             for (i32 base = thread_id() - lane; base < cnt; base += gridDim.x * blockDim.x) {
                 const i32 i = base + lane;
                 bool keep = false;
@@ -1059,7 +1423,7 @@ __global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp)
                     u = in[i];
                     a.tgt[u] = -1;
                     const i32 p = a.R[u];
-                    if (p != u) a.kw[p] = part_kw(a, a.K[a.P[u]], p);  // u joined p this round: p's totals are final
+                    if (p != u) Ar<R>::set_kw(a, a.K[a.P[u]], p);  // u joined p this round: p's totals are final
                     keep = a.act[u] && a.size[u] == 1 && p == u;
                 }
                 append(keep, u, out, acc + 2 + b);
@@ -1071,7 +1435,7 @@ __global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp)
         if (threadIdx.x == 0) {
             for (int b = 0; b < 3; ++b) {
                 const u32 k = ks[b];
-                rl[k] = lp.buf[(rb >> k) & 1] + (size_t)k * n;
+                rl[k] = lp.buf[(rb >> k) & 1] + ro[k];
                 rc[k] = (i32)ldv(acc + 2 + b);
                 rb ^= 1u << k;
             }
@@ -1087,8 +1451,9 @@ __global__ void __launch_bounds__(BLOCK_T) k_refine_level(RefArgs a, RefLoop lp)
 }
 
 // ---- aggregation ---------------------------------------------------------------------------------------------------
+template <class W>
 struct AggArgs {
-    G g;
+    G<W> g;
     const i64* off;   // members of new vertex C: mem[off[C] .. off[C+1])
     const i32* mem;
     const i32* newid;
@@ -1098,10 +1463,15 @@ struct AggArgs {
     i64* ow;
     i32* gkey;
     i64* gval;
+    const i64* toff;  // a long new row's table at gkey + toff[C] - tbase (lean sizes), or nullptr: at 2 optr[C]
+    i64* ocnt;        // exact sizes, first pass: the new rows' lengths (else nullptr)
+    i64 tbase = 0;    // lean: the first table slot of the batch of long rows being aggregated
+    i32 nnew = 0;     // the new graph's vertices (a long row's table has at most 2 slots per one)
 };
 
-template <class Grp, bool P2>
-__device__ void agg_one(Grp grp, Tab<P2> t, const AggArgs& a, i32 C, i32* cnt) {
+// a new row C: its entries counted (CNT: into ocnt[C]) or written at optr[C] (oend[C] after them)
+template <bool CNT, class Grp, bool P2, class W>
+__device__ void agg_one(Grp grp, Tab<P2> t, const AggArgs<W>& a, i32 C, i32* cnt) {
     const int r = grp.rank(), T = grp.count();
     for (u32 s = r; s < t.cap; s += T) {
         t.key[s] = -1;
@@ -1116,14 +1486,21 @@ __device__ void agg_one(Grp grp, Tab<P2> t, const AggArgs& a, i32 C, i32* cnt) {
         for (i64 e = a.g.ptr[u] + lane; e < a.g.end[u]; e += 32) {
             const i32 k = a.newid[a.g.idx[e]];
             if (k == C)
-                self += a.g.w[e];
+                self += a.g.wt(e);
             else
-                t.add(k, a.g.w[e]);
+                t.add(k, a.g.wt(e));
         }
     }
     self = WarpG().sum(self);
     if ((threadIdx.x & 31) == 0 && self) t.add(C, self);
     grp.sync();
+    if constexpr (CNT) {
+        for (u32 s = r; s < t.cap; s += T)
+            if (t.key[s] >= 0) atomicAdd(cnt, 1);
+        grp.sync();
+        if (r == 0) a.ocnt[C] = *cnt;
+        return;
+    }
     const i64 b = a.optr[C];
     for (u32 s = r; s < t.cap; s += T) {
         const i32 k = t.key[s];
@@ -1137,7 +1514,8 @@ __device__ void agg_one(Grp grp, Tab<P2> t, const AggArgs& a, i32 C, i32* cnt) {
 }
 
 // the rows of one list (count on the device), grid-stride
-__global__ void k_agg_warp(AggArgs a, const i32* list, const ull* cnt, const i64* ub) {
+template <bool CNT, class W>
+__global__ void k_agg_warp(AggArgs<W> a, const i32* list, const ull* cnt, const i64* ub) {
     __shared__ i32 skey[WARPS][WARP_CAP];
     __shared__ i64 sval[WARPS][WARP_CAP];
     __shared__ i32 scnt[WARPS];
@@ -1145,21 +1523,18 @@ __global__ void k_agg_warp(AggArgs a, const i32* list, const ull* cnt, const i64
     const i32 c = (i32)*cnt;
     for (i32 i = blockIdx.x * WARPS + w; i < c; i += gridDim.x * WARPS) {
         const i32 C = list[i];
-        u32 cap = 32;
-        while (cap < 2 * ub[C]) cap <<= 1;
-        agg_one(WarpG(), Tab<true>{skey[w], sval[w], cap}, a, C, &scnt[w]);
+        agg_one<CNT>(WarpG(), Tab<true>{skey[w], sval[w], table_cap(ub[C], WARP_CAP)}, a, C, &scnt[w]);
     }
 }
-__global__ void k_agg_block(AggArgs a, const i32* list, const ull* cnt, const i64* ub) {
+template <bool CNT, class W>
+__global__ void k_agg_block(AggArgs<W> a, const i32* list, const ull* cnt, const i64* ub) {
     __shared__ i32 skey[BLOCK_CAP];
     __shared__ i64 sval[BLOCK_CAP];
     __shared__ i32 scnt;
     const i32 c = (i32)*cnt;
     for (i32 i = blockIdx.x; i < c; i += gridDim.x) {
         const i32 C = list[i];
-        u32 cap = 32;
-        while (cap < 2 * ub[C]) cap <<= 1;
-        agg_one(BlockG{nullptr}, Tab<true>{skey, sval, cap}, a, C, &scnt);
+        agg_one<CNT>(BlockG{nullptr}, Tab<true>{skey, sval, table_cap(ub[C], BLOCK_CAP)}, a, C, &scnt);
     }
 }
 // Rows longer than BLOCK_DEG (one block each was the slowest part of aggregation: a block's atomics one after another,
@@ -1167,31 +1542,48 @@ __global__ void k_agg_block(AggArgs a, const i32* list, const ull* cnt, const i6
 // compacted in chunks of AGG_CHUNK slots spread over all blocks, filled by one warp per member vertex (edges into C
 // itself summed first). Positions in a row by atomics on oend[C] (from optr[C]): the order of a row's entries is free.
 constexpr i64 AGG_CHUNK = 4096;
+// lean: slots of the long new rows' tables per batch (ELG_AGG_SLOTS for tests and experiments): 1.5 GiB
+inline i64 agg_slots() {
+    static const i64 v = [] {
+        const char* e = std::getenv("ELG_AGG_SLOTS");
+        return e && *e ? std::max(1ll, std::atoll(e)) : 1ll << 27;
+    }();
+    return v;
+}
+// a long new row's table: 2 slots per upper-bound edge, at most 2^32 - 1 (its keys, new vertices, are fewer than 2^31)
+__device__ inline u32 big_work(i64 ub) { return (u32)min(2 * ub, (i64)0xffffffff); }  // a row's chunks: big_work / AGG_CHUNK
+// ... and at most 2 slots per new vertex (its keys): an upper level's row over a large community has an upper bound of
+// hundreds of millions of edges into a few million vertices (tall's level 3: a 646 M slot table; docs/experiments.md 68)
+__device__ inline u32 big_cap(i64 ub, i32 N) { return (u32)min(min(2 * ub, 2 * (i64)N), (i64)0xffffffff); }
 // (row, chunk) pairs of the long rows (every block walking every row cost more than the work: thousands of rows at
 // heart360's level 2)
-__global__ void k_agg_big_pairs(const i32* list, const ull* cnt, const i64* ub, int2* pairs, ull* np) {
+// toff: only the rows whose table starts in [lo, hi) (a batch)
+__global__ void k_agg_big_pairs(const i32* list, const ull* cnt, const i64* ub, int2* pairs, ull* np, const i64* toff,
+                                i64 lo, i64 hi) {
     const i32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (i32)*cnt) return;
     const i32 C = list[i];
-    const i32 k = (i32)((2 * ub[C] + AGG_CHUNK - 1) / AGG_CHUNK);
+    if (toff && (toff[C] < lo || toff[C] >= hi)) return;
+    const i32 k = (i32)(((i64)big_work(ub[C]) + AGG_CHUNK - 1) / AGG_CHUNK);
     const ull b = atomicAdd(np, (ull)k);
     for (i32 j = 0; j < k; ++j) pairs[b + j] = make_int2(C, j);
 }
-// f(C, optr[C], first slot, end slot) for the pairs, one block each in turn
-template <class F>
-__device__ void big_chunks(const AggArgs& a, const int2* pairs, const ull* np, const i64* ub, F f) {
+// f(C, optr[C], table base, first slot, end slot) for the pairs, one block each in turn
+template <class W, class F>
+__device__ void big_chunks(const AggArgs<W>& a, const int2* pairs, const ull* np, const i64* ub, F f) {
     const i64 c = (i64)*np;
     for (i64 p = blockIdx.x; p < c; p += gridDim.x) {
         const int2 q = pairs[p];
-        const i64 cap = 2 * ub[q.x], s0 = (i64)q.y * AGG_CHUNK;
-        f(q.x, a.optr[q.x], s0, min(cap, s0 + AGG_CHUNK));
+        const i64 cap = big_cap(ub[q.x], a.nnew), s0 = (i64)q.y * AGG_CHUNK;  // chunks past the table: no slots
+        f(q.x, a.optr[q.x], a.toff ? a.toff[q.x] - a.tbase : 2 * a.optr[q.x], s0, min(cap, s0 + AGG_CHUNK));
     }
 }
-__global__ void __launch_bounds__(BLOCK_T) k_agg_big_clear(AggArgs a, const int2* pairs, const ull* np, const i64* ub) {
-    big_chunks(a, pairs, np, ub, [&](i32 C, i64 b, i64 s0, i64 s1) {
+template <class W>
+__global__ void __launch_bounds__(BLOCK_T) k_agg_big_clear(AggArgs<W> a, const int2* pairs, const ull* np, const i64* ub) {
+    big_chunks(a, pairs, np, ub, [&](i32 C, i64 b, i64 tb, i64 s0, i64 s1) {
         for (i64 s = s0 + threadIdx.x; s < s1; s += blockDim.x) {
-            a.gkey[2 * b + s] = -1;
-            a.gval[2 * b + s] = 0;
+            a.gkey[tb + s] = -1;
+            a.gval[tb + s] = 0;
         }
         if (s0 == 0 && threadIdx.x == 0) a.oend[C] = b;
     });
@@ -1201,36 +1593,120 @@ __global__ void k_agg_big_list(i32 n, const i32* newid, const i64* ub, i32* list
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
     append(u < n && ub[newid[u]] > BLOCK_DEG, u, list, cnt);
 }
-__global__ void k_agg_big_add(AggArgs a, const i32* list, const ull* cnt, const i64* ub) {
+template <class W>
+__global__ void k_agg_big_add(AggArgs<W> a, const i32* list, const ull* cnt, const i64* ub) {
     const int lane = threadIdx.x & 31;
     const i32 c = (i32)*cnt;
     for (i32 i = (i32)((blockIdx.x * blockDim.x + threadIdx.x) >> 5); i < c; i += (i32)((gridDim.x * blockDim.x) >> 5)) {
         const i32 u = list[i];
         const i32 C = a.newid[u];
-        const i64 tb = 2 * a.optr[C];
-        const Tab<false> t{a.gkey + tb, a.gval + tb, (u32)(2 * ub[C])};
+        const i64 tb = a.toff ? a.toff[C] - a.tbase : 2 * a.optr[C];
+        const Tab<false> t{a.gkey + tb, a.gval + tb, big_cap(ub[C], a.nnew)};
         i64 self = 0;
         for (i64 e = a.g.ptr[u] + lane; e < a.g.end[u]; e += 32) {
             const i32 k = a.newid[a.g.idx[e]];
             if (k == C)
-                self += a.g.w[e];
+                self += a.g.wt(e);
             else
-                t.add(k, a.g.w[e]);
+                t.add(k, a.g.wt(e));
         }
         self = WarpG().sum(self);
         if (lane == 0 && self) t.add(C, self);
     }
 }
+// The same filled from shared memory: a block takes a (row, chunk) pair's share of the row's members (members split
+// evenly over the row's chunks, about AGG_CHUNK / 2 edges each), sums their edges in a shared table (a key that finds
+// no slot within PROBES goes straight to the global table) and then adds the table's entries to the global table.
+// A long new row has few distinct neighbours against its edges (t5m level 2: 51 M edges into 6.8 M), so the global
+// atomics fall from one per edge to about one per distinct key and chunk. Sums are integers: the same totals.
+constexpr int PROBES = 16;
+__device__ inline bool try_add(i32* key, i64* val, i32 k, i64 w) {
+    u32 s = hash32(k) & (BLOCK_CAP - 1);
+    for (int p = 0; p < PROBES; ++p) {
+        const i32 prev = atomicCAS(&key[s], -1, k);
+        if (prev == -1 || prev == k) {
+            atomicAdd((ull*)&val[s], (ull)w);
+            return true;
+        }
+        s = (s + 1) & (BLOCK_CAP - 1);
+    }
+    return false;
+}
+template <class W>
+__global__ void __launch_bounds__(BLOCK_T) k_agg_big_fill(AggArgs<W> a, const int2* pairs, const ull* np, const i64* ub) {
+    __shared__ i32 skey[BLOCK_CAP];
+    __shared__ i64 sval[BLOCK_CAP];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const i64 c = (i64)*np;
+    for (i64 p = blockIdx.x; p < c; p += gridDim.x) {
+        const int2 q = pairs[p];
+        const i32 C = q.x;
+        const i64 k = ((i64)big_work(ub[C]) + AGG_CHUNK - 1) / AGG_CHUNK, m0 = a.off[C], M = a.off[C + 1] - m0;
+        const i64 i0 = m0 + M * q.y / k, i1 = m0 + M * (q.y + 1) / k;
+        if (i0 == i1) continue;  // the whole block
+        for (int s = threadIdx.x; s < BLOCK_CAP; s += BLOCK_T) {
+            skey[s] = -1;
+            sval[s] = 0;
+        }
+        __syncthreads();
+        const i64 tb = a.toff ? a.toff[C] - a.tbase : 2 * a.optr[C];
+        const Tab<false> t{a.gkey + tb, a.gval + tb, big_cap(ub[C], a.nnew)};
+        i64 self = 0;
+        for (i64 i = i0 + w; i < i1; i += BLOCK_T / 32) {
+            const i32 u = a.mem[i];
+            for (i64 e = a.g.ptr[u] + lane; e < a.g.end[u]; e += 32) {
+                const i32 kk = a.newid[a.g.idx[e]];
+                const i64 x = a.g.wt(e);
+                if (kk == C)
+                    self += x;
+                else if (!try_add(skey, sval, kk, x))
+                    t.add(kk, x);
+            }
+        }
+        self = WarpG().sum(self);
+        if (lane == 0 && self) t.add(C, self);
+        __syncthreads();
+        for (int s = threadIdx.x; s < BLOCK_CAP; s += BLOCK_T)
+            if (skey[s] >= 0) t.add(skey[s], sval[s]);
+        __syncthreads();
+    }
+}
+// exact sizes: the long rows' entries counted into ocnt (their tables filled), then their places from optr
+template <class W>
+__global__ void __launch_bounds__(BLOCK_T) k_agg_big_count(AggArgs<W> a, const int2* pairs, const ull* np, const i64* ub) {
+    __shared__ i32 m;
+    const int lane = threadIdx.x & 31;
+    if (threadIdx.x == 0) m = 0;
+    __syncthreads();
+    big_chunks(a, pairs, np, ub, [&](i32 C, i64, i64 tb, i64 s0, i64 s1) {
+        const i32* key = a.gkey + tb;
+        for (i64 s = s0 + threadIdx.x; s - threadIdx.x < s1; s += blockDim.x) {
+            const unsigned bl = __ballot_sync(0xffffffffu, s < s1 && key[s] >= 0);
+            if (lane == 0 && bl) atomicAdd(&m, __popc(bl));
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            if (m) atomicAdd((ull*)(a.ocnt + C), (ull)m);
+            m = 0;
+        }
+        __syncthreads();
+    });
+}
+__global__ void k_agg_big_start(const int2* pairs, const ull* np, const i64* optr, i64* oend) {
+    for (i64 p = blockIdx.x * (i64)blockDim.x + threadIdx.x; p < (i64)*np; p += (i64)gridDim.x * blockDim.x)
+        if (pairs[p].y == 0) oend[pairs[p].x] = optr[pairs[p].x];
+}
 // a chunk's entries counted, its place taken from oend[C] at once, then written
-__global__ void __launch_bounds__(BLOCK_T) k_agg_big_out(AggArgs a, const int2* pairs, const ull* np, const i64* ub) {
+template <class W>
+__global__ void __launch_bounds__(BLOCK_T) k_agg_big_out(AggArgs<W> a, const int2* pairs, const ull* np, const i64* ub) {
     __shared__ i32 m;
     __shared__ i64 base;
     const int lane = threadIdx.x & 31;
     if (threadIdx.x == 0) m = 0;
     __syncthreads();
-    big_chunks(a, pairs, np, ub, [&](i32 C, i64 b, i64 s0, i64 s1) {
-        const i32* key = a.gkey + 2 * b;
-        const i64* val = a.gval + 2 * b;
+    big_chunks(a, pairs, np, ub, [&](i32 C, i64, i64 tb, i64 s0, i64 s1) {
+        const i32* key = a.gkey + tb;
+        const i64* val = a.gval + tb;
         for (i64 s = s0 + threadIdx.x; s - threadIdx.x < s1; s += blockDim.x) {
             const unsigned bl = __ballot_sync(0xffffffffu, s < s1 && key[s] >= 0);
             if (lane == 0 && bl) atomicAdd(&m, __popc(bl));
@@ -1267,17 +1743,36 @@ __global__ void k_rowsum(i32 n, const i64* ptr, const W* w, double* k) {
     k[u] = x;
 }
 template <class W>
-__global__ void k_fixed(i64 m, const W* w, double scale, i64* out) {
-    const i64 e = blockIdx.x * (i64)blockDim.x + threadIdx.x;
-    if (e < m) out[e] = (i64)((double)w[e] * scale);
-}
-__global__ void k_kf(i32 n, const i64* ptr, const i64* w, i64* kf) {  // one warp per vertex
+__global__ void k_kf(G<W> g, i64* kf) {  // one warp per vertex
     const i32 u = (i32)((blockIdx.x * (u64)blockDim.x + threadIdx.x) >> 5);
-    if (u >= n) return;
+    if (u >= g.n) return;
     i64 s = 0;
-    for (i64 e = ptr[u] + (threadIdx.x & 31); e < ptr[u + 1]; e += 32) s += w[e];
+    for (i64 e = g.ptr[u] + (threadIdx.x & 31); e < g.end[u]; e += 32) s += g.wt(e);
     s = WarpG().sum(s);
     if ((threadIdx.x & 31) == 0) kf[u] = s;
+}
+// verbose: a level's edges (o[0]), those in rows longer than BLOCK_DEG (o[1]), the aggregation's global-table rows'
+// upper bounds (o[2]: ub > BLOCK_DEG) and the new graph's edges (o[3])
+__global__ void k_vstat(i32 n, const i64* ptr, const i64* end, i32 N, const i64* ub, const i64* optr, const i64* oend,
+                        ull* o) {
+    const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u < n) {
+        const i64 d = end[u] - ptr[u];
+        atomicAdd(o, (ull)d);
+        if (d > BLOCK_DEG) atomicAdd(o + 1, (ull)d);
+    }
+    if (u < N) {
+        if (ub[u] > BLOCK_DEG) atomicAdd(o + 2, (ull)ub[u]);
+        atomicAdd(o + 3, (ull)(oend[u] - optr[u]));
+    }
+}
+// lean sizes: x[u] = a long row's table slots (2 per edge for a graph's rows, ptr[u] .. end[u] or ptr[u + 1];
+// big_cap(ub, n) for a new row being aggregated, len = ub), 0 for the others; scanned into the tables' offsets
+__global__ void k_tslots(i32 n, const i64* ptr, const i64* end, const i64* len, i64* x) {
+    const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= n) return;
+    const i64 d = len ? len[u] : (end ? end[u] : ptr[u + 1]) - ptr[u];
+    x[u] = d <= BLOCK_DEG ? 0 : len ? (i64)big_cap(d, n) : 2 * d;
 }
 __global__ void k_iota(i32 n, i32* x) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1371,7 +1866,8 @@ __global__ void k_fill32(i32 n, i32* x, i32 v) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
     if (u < n) x[u] = v;
 }
-__global__ void k_agg_prep(i32 n, const i32* P, const i32* newid, const G g, const i64* kf, i32* low, i64* ub,
+template <class W>
+__global__ void k_agg_prep(i32 n, const i32* P, const i32* newid, const G<W> g, const i64* kf, i32* low, i64* ub,
                            i64* kfo) {
     const i32 u = blockIdx.x * blockDim.x + threadIdx.x;
     if (u >= n) return;
@@ -1555,23 +2051,69 @@ void coop(void (*k)(A, B), int grid, A a, B b, cudaStream_t s) {
 inline unsigned blocks(i64 n, int t) { return (unsigned)std::max<i64>(1, (n + t - 1) / t); }
 
 // ---- device memory: grow-only buffers ------------------------------------------------------------------------------
+std::atomic<size_t> buf_total{0};  // bytes held by every Buf of the process (ECA_LEIDEN_VERBOSE=2 prints each growth)
+// spill: a buffer read as rows (an aggregate graph's idx and w) may live in pinned mapped host memory when the GPU has
+// no room (the call's last resort, with its input read on the host; ELG_SPILL=1: always, a test)
 struct Buf {
     void* p = nullptr;
+    void* host = nullptr;  // p's host side when it is on the host
     size_t cap = 0;
+    bool spill = false;
+    void drop() {
+        if (host)
+            CK(cudaFreeHost(host));
+        else if (p)
+            CK(cudaFree(p));
+        if (!host) buf_total -= cap;
+        p = host = nullptr;
+        cap = 0;
+    }
     template <class T>
-    T* get(size_t count) {
+    T* get(size_t count, int line = __builtin_LINE()) {
         const size_t b = std::max<size_t>(count, 1) * sizeof(T);
         if (b > cap) {
-            if (p) CK(cudaFree(p));
-            p = nullptr;
-            cap = 0;
-            CK(cudaMalloc(&p, b));
+            drop();
+            if (verbosity() > 1)
+                std::fprintf(stderr, "eca-leiden-gpu: buffer at line %d: %zu MiB, all buffers %zu MiB\n", line, b >> 20,
+                             (buf_total + b) >> 20);
+            static const bool spill_all = [] {
+                const char* e = std::getenv("ELG_SPILL");
+                return e && *e == '1';
+            }();
+            cudaError_t e = spill && spill_all ? cudaErrorMemoryAllocation : cudaMalloc(&p, b);
+            if (e == cudaErrorMemoryAllocation && spill) {
+                cudaGetLastError();
+                p = nullptr;
+                if (cudaHostAlloc(&host, b, cudaHostAllocMapped) == cudaSuccess) {
+                    CK(cudaHostGetDevicePointer(&p, host, 0));
+                    if (verbosity() > 0)
+                        std::fprintf(stderr, "eca-leiden-gpu: buffer at line %d: %zu MiB on the host\n", line, b >> 20);
+                    cap = b;
+                    return (T*)p;
+                }
+                host = nullptr;
+                cudaGetLastError();
+            }
+            if (e == cudaErrorMemoryAllocation) {  // not sticky: clear it and say how far short the GPU is
+                cudaGetLastError();
+                size_t fr = 0, tot = 0;
+                cudaMemGetInfo(&fr, &tot);
+                throw CudaError("out of GPU memory: " + std::to_string(b >> 20) + " MiB asked for, " +
+                                std::to_string(fr >> 20) + " MiB free of " + std::to_string(tot >> 20));
+            }
+            CK(e);
             cap = b;
+            buf_total += b;
         }
         return (T*)p;
     }
+    void release() { drop(); }  // the memory back (the stream's work on it finished first)
     ~Buf() {
-        if (p) cudaFree(p);
+        if (host)
+            cudaFreeHost(host);
+        else if (p)
+            cudaFree(p);
+        if (!host) buf_total -= cap;
     }
 };
 
@@ -1586,9 +2128,10 @@ struct ElgWork {
     int device = -1;
     cudaStream_t s = nullptr;
     int* hstat = nullptr;  // pinned: a level's sweeps, rounds, communities, parts
+    i64* hstat64 = nullptr;  // pinned, after them: sizes read back (lean)
     int coop_move = 0, coop_ref = 0, coop_det = 0, coop_col = 0;  // resident kernels: blocks that fit at once
-    Buf in_ptr, in_idx, in_w, w0, k, kf0, kf, kfn, com, q, map, sz, K, aff, R, Kr, kw, size, cext, act, tgt, wtr, pr,
-        seen, ren, newid, keys2, mem, off, low, ub, init, l0, bl, cnt, gkey, gval, tmp, wl[2], lcnt, dstat, chk, piece;
+    Buf in_ptr, in_idx, in_w, pairs, goff, kf, kfn, com, q, map, sz, K, aff, R, Kr, kw, size, cext, act, tgt, wtr, pr,
+        seen, ren, keys2, bl, cnt, gkey, gval, tmp, wl[2], lcnt, dstat, chk, piece;
     Buf dcls[2], dorder[2], dcs[2], dncol, drank, dkey1, dkey2, dval, cflag, dfrm, dk2;  // deterministic mode (0: level 0's)
     Lv lv[2];
     ~ElgWork() {
@@ -1605,7 +2148,7 @@ namespace {
 // carry compute capability 7.0 and newer, and a TITAN Xp or P100 (6.x) would fail at the first kernel.
 void kernel_image() {
     cudaFuncAttributes fa;
-    if (cudaFuncGetAttributes(&fa, k_move_level) == cudaSuccess) return;
+    if (cudaFuncGetAttributes(&fa, k_move_level<i64>) == cudaSuccess) return;
     cudaGetLastError();
     int dev = 0, ma = 0, mi = 0;
     cudaGetDevice(&dev);
@@ -1630,21 +2173,29 @@ void ready(ElgWork& wk) {
     int coop = 0, sms = 0, bm = 0, br = 0, bd = 0, bc = 0;
     CK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bm, k_move_level, BLOCK_T, 0));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&br, k_refine_level, BLOCK_T, 0));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bd, k_move_det, BLOCK_T, 0));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bc, k_colour, BLOCK_T, 0));
+    auto occ = [](auto k) {  // blocks of k per SM
+        int b = 0;
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, k, BLOCK_T, 0));
+        return b;
+    };
+    // the fewest over the weight types (the input's float or double, the aggregate graphs' int64)
+    bm = std::min({occ(k_move_level<float>), occ(k_move_level<double>), occ(k_move_level<i64>)});
+    br = std::min({occ(k_refine_level<false, float>), occ(k_refine_level<false, double>), occ(k_refine_level<false, i64>),
+                   occ(k_refine_level<true, float>), occ(k_refine_level<true, double>), occ(k_refine_level<true, i64>)});
+    bd = std::min({occ(k_move_det<float>), occ(k_move_det<double>), occ(k_move_det<i64>)});
+    bc = std::min({occ(k_colour<float>), occ(k_colour<double>), occ(k_colour<i64>)});
     if (!coop || bm < 1 || br < 1 || bd < 1 || bc < 1) throw std::runtime_error("this GPU cannot run the resident kernels");
     cudaStream_t s = nullptr;  // a blocking stream: it waits for work on the legacy default stream (CuPy's default)
     CK(cudaStreamCreate(&s));
     int* h = nullptr;
-    if (cudaMallocHost(&h, 8 * sizeof(int)) != cudaSuccess) {
+    if (cudaMallocHost(&h, 16 * sizeof(int)) != cudaSuccess) {
         cudaGetLastError();
         cudaStreamDestroy(s);
         throw std::runtime_error("cannot allocate pinned host memory");
     }
     wk.s = s;
     wk.hstat = h;
+    wk.hstat64 = (i64*)(h + 8);
     wk.coop_move = bm * sms;
     wk.coop_ref = br * sms;
     wk.coop_det = bd * sms;
@@ -1662,6 +2213,11 @@ struct Run {
     ElgWork& W;
     cudaStream_t s;
     explicit Run(ElgWork& w) : W(w), s(w.s) {}
+    i64 fetch(const i64* x) {  // one value from the device, waited for
+        CK(cudaMemcpyAsync(W.hstat64, x, sizeof(i64), cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        return W.hstat64[0];
+    }
     i64 sum_double_to_host(const double* x, i32 n, double* out) {
         size_t tb = 0;
         CK(cub::DeviceReduce::Sum(nullptr, tb, x, (double*)nullptr, n, s));
@@ -1704,15 +2260,27 @@ struct Run {
         return W.hstat[6];
     }
     // q's labels (in [0, k)) by community size, largest first, ties by lowest vertex, into out (host)
+    // Room for the aggregation's arrays (and canonical's) in the refinement's, dead from a level's aggregation on:
+    // k_refine_init sets them again, and wtr is written before it is read. low, mem in pr; init, newid in kw; off in
+    // Kr; ub in wtr (n + 1 each).
+    void spare(i32 n, i32*& low, i32*& mem, i32*& init, i32*& newid, i64*& off, i64*& ub) {
+        low = (i32*)W.pr.get<int2>(n);
+        mem = low + n;
+        init = (i32*)W.kw.get<double>(n);
+        newid = init + n;
+        off = W.Kr.get<i64>((size_t)n + 1);
+        ub = W.wtr.get<i64>((size_t)n + 1);
+    }
+
     void canonical(i32 n, i32 k, const i32* q, i32* out) {
         i32* cnt = W.seen.get<i32>(n);
-        i32* first = W.low.get<i32>(n);
-        i32* list = W.mem.get<i32>(n);  // the labels 0 .. k, then by key
+        // the refinement's arrays, as partition's aggregation uses them (spare())
+        i32 *first, *list, *rank, *lab;  // list: the labels 0 .. k, then by key
+        i64 *ub, *off;
+        spare(n, first, list, lab, rank, off, ub);
         i32* list2 = W.keys2.get<i32>(n);
-        u64* key = (u64*)W.ub.get<i64>((size_t)n + 1);
-        u64* key2 = (u64*)W.off.get<i64>((size_t)n + 1);
-        i32* rank = W.newid.get<i32>(n);
-        i32* lab = W.init.get<i32>(n);
+        u64* key = (u64*)ub;
+        u64* key2 = (u64*)off;
         CK(cudaMemsetAsync(cnt, 0, k * sizeof(i32), s));
         k_fill32<<<blocks(k, 256), 256, 0, s>>>(k, first, INT_MAX);
         if (k <= CENSUS_SMALL)
@@ -1741,7 +2309,8 @@ struct Run {
     // Deterministic mode: graph g's colouring as the CPU build's colour(): greedy in vertex order (k_colour), the
     // classes ranked by mix(key ^ c), the vertices sorted by (class, row-length bin) into order with the offsets cs
     // (3 per class); cls: each vertex's class; ncol: the classes (device), at most cmax
-    void colour(const G& g, u64 key, i64 cmax, i32* cls, i32* order, i32* cs, int* ncol) {
+    template <class Wt>
+    void colour(const G<Wt>& g, u64 key, i64 cmax, i32* cls, i32* order, i32* cs, int* ncol) {
         const i32 n = g.n;
         i32* rank = W.drank.get<i32>(n);
         i32* k1 = W.dkey1.get<i32>(n);
@@ -1749,7 +2318,7 @@ struct Run {
         i32* val = W.dval.get<i32>(n);
         k_fill32<<<blocks(n, 256), 256, 0, s>>>(n, cls, -1);
         CK(cudaMemsetAsync(ncol, 0, sizeof(int), s));
-        coop(k_colour, grid(n, W.coop_col), g, ColOut{cls, ncol}, s);
+        coop(k_colour<Wt>, grid(n, W.coop_col), g, ColOut{cls, ncol}, s);
         k_class_rank<<<std::min<unsigned>(64, blocks(n, 256)), 256, 0, s>>>(ncol, key, rank);
         k_det_keys<<<blocks(n, 256), 256, 0, s>>>(g, rank, cls, k1, val);
         int bits = 1;
@@ -1764,9 +2333,11 @@ struct Run {
 };
 
 template <class W>
+// release: the input's idx and w (copied from the host's hidx, hw into wk.in_idx, in_w) leave the GPU after each
+// iteration's level 0 and come back for the next and at the end (so the upper levels have their memory)
 void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 m, double resolution, int iterations,
                u64 seed, double randomness, double tolerance, double tolerance_drop, int max_sweeps, bool det,
-               Stats& st) {
+               Stats& st, const i32* hidx = nullptr, const W* hw = nullptr, bool release = false) {
     ElgWork& wk = run.W;
     cudaStream_t s = run.s;
     const bool vb = verbosity() > 0;
@@ -1777,13 +2348,25 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
     // deterministic local moving: at most one block per det_v vertices (docs/experiments.md, section 49: 64 and 256
     // 2-6 % faster than a full grid on the small levels, 1024 slower)
     static const i64 det_v = std::max(1, std::getenv("ELG_DET_V") ? std::atoi(std::getenv("ELG_DET_V")) : 64);
+    // Lean sizes from LEAN_EDGES input edges on (ELG_LEAN=1 / 0: always / never): the long rows' tables and the
+    // aggregate graphs get what each level needs, read back once per aggregation (and once per iteration for the
+    // input's long rows), instead of the input's size set aside before the levels (2 table slots and 2 aggregate edges
+    // per input edge: 48 of the 56 bytes per edge). Below, the host round trips would cost more than the memory.
+    static const char* lean_env = std::getenv("ELG_LEAN");
+    const bool lean = lean_env && *lean_env ? std::atoi(lean_env) != 0 : m >= LEAN_EDGES;
+    static const bool big_smem = [] {  // ELG_BIG_SMEM=0: the per-edge global path (experiment)
+        const char* e = std::getenv("ELG_BIG_SMEM");
+        return !(e && *e == '0');
+    }();
+    static const char* exact_s = std::getenv("ELG_EXACT");
+    static const int exact_env = exact_s && *exact_s ? std::atoi(exact_s) : -1;
     i32* q = wk.q.get<i32>(n);
     k_iota<<<blocks(n, 256), 256, 0, s>>>(n, q);
     // fixed point: the largest power of two that keeps 2m below 2^61; deterministic mode: that keeps 2m's bound
     // nnz * (largest weight) below 2^61, exact (as the CPU build's; a sum's last bits depend on its order)
     double two_m_d = 0;
     if (det) {
-        ull* mx = (ull*)wk.k.get<double>(1);
+        ull* mx = (ull*)wk.kfn.get<i64>(n);
         CK(cudaMemsetAsync(mx, 0, sizeof(ull), s));
         k_maxw<<<std::min<unsigned>(blocks(m, 256), 1024), 256, 0, s>>>(m, w, mx);
         CK(cudaGetLastError());
@@ -1794,7 +2377,7 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
         std::memcpy(&mw, &bits, sizeof mw);
         two_m_d = (double)m * mw;
     } else {
-        double* k = wk.k.get<double>(n);
+        double* k = (double*)wk.kfn.get<i64>(n);  // kfn is free until the first aggregation
         k_rowsum<<<blocks(n, 256), 256, 0, s>>>(n, ptr, w, k);
         CK(cudaGetLastError());
         run.sum_double_to_host(k, n, &two_m_d);
@@ -1805,18 +2388,33 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
     std::frexp(two_m_d, &e2);
     const int shift = std::min(1000, std::max(-1000, 61 - e2));
     const double scale = std::ldexp(1.0, shift);
-    i64* w0 = wk.w0.get<i64>(m);
-    k_fixed<<<blocks(m, 256), 256, 0, s>>>(m, w, scale, w0);
-    i64* kf0 = wk.kf0.get<i64>(n);
-    k_kf<<<blocks((i64)n * 32, 256), 256, 0, s>>>(n, ptr, w0, kf0);
+    G<W> g0{n, ptr, ptr + 1, idx, w, scale, shift};  // level 0: the input, its weights in fixed point as read
+    bool gone = false;  // release: the input's idx and w are off the GPU
+    auto reload = [&](bool last) {  // first the aggregate graphs that level 0 does not need give their memory back
+        if (!gone) return;          // (level 1's output; last: both), else the input finds the upper levels' room taken
+        CK(cudaStreamSynchronize(s));
+        for (int i = last ? 0 : 1; i < 2; ++i) {
+            wk.lv[i].idx.release();
+            wk.lv[i].w.release();
+        }
+        i32* b = wk.in_idx.get<i32>(m);
+        W* c = (W*)wk.in_w.get<char>(m * sizeof(W));
+        CK(cudaMemcpyAsync(b, hidx, m * sizeof(i32), cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(c, hw, m * sizeof(W), cudaMemcpyHostToDevice, s));
+        g0.idx = b;
+        g0.w = c;
+        gone = false;
+    };
+    i64* kf = wk.kf.get<i64>(n);  // made again at every iteration's start (no kept copy: 8 B per vertex)
+    k_kf<<<blocks((i64)n * 32, 256), 256, 0, s>>>(g0, kf);
     CK(cudaGetLastError());
     i64 two_m = 0;
     {
         size_t tb = 0;
-        CK(cub::DeviceReduce::Sum(nullptr, tb, kf0, (i64*)nullptr, n, s));
+        CK(cub::DeviceReduce::Sum(nullptr, tb, kf, (i64*)nullptr, n, s));
         char* t = wk.tmp.get<char>(tb + 64);
         i64* res = (i64*)(t + ((tb + 15) / 16) * 16);
-        CK(cub::DeviceReduce::Sum(t, tb, kf0, res, n, s));
+        CK(cub::DeviceReduce::Sum(t, tb, kf, res, n, s));
         CK(cudaMemcpyAsync(&two_m, res, sizeof(i64), cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
     }
@@ -1824,7 +2422,6 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
     const double gf = resolution / (double)two_m;
     const double theta = randomness * scale;
 
-    i64* kf = wk.kf.get<i64>(n);
     i64* kfn = wk.kfn.get<i64>(n);
     i32* com = wk.com.get<i32>(n);
     i32* map = wk.map.get<i32>(n);
@@ -1832,31 +2429,33 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
     i64* K = wk.K.get<i64>(n);
     unsigned char* aff = wk.aff.get<unsigned char>(n);
     i32* R = wk.R.get<i32>(n);
+    i32 *low, *mem, *init, *newid;
+    i64 *off, *ub;
+    run.spare(n, low, mem, init, newid, off, ub);
     int2* pr = wk.pr.get<int2>(n);
-    i64* Kr = wk.Kr.get<i64>(n);
+    i64* Kr = wk.Kr.get<i64>((size_t)n + 1);
     double* kw = wk.kw.get<double>(n);
     i32* size = wk.size.get<i32>(n);
     i64* cext = wk.cext.get<i64>(n);
     unsigned char* act = wk.act.get<unsigned char>(n);
     i32* tgt = wk.tgt.get<i32>(n);
-    i64* wtr = wk.wtr.get<i64>(n);
+    i64* wtr = wk.wtr.get<i64>((size_t)n + 1);
     i32* ren = wk.ren.get<i32>((size_t)n + 1);
-    i32* newid = wk.newid.get<i32>(n);
     i32* keys2 = wk.keys2.get<i32>(n);
-    i32* mem = wk.mem.get<i32>(n);
-    i64* off = wk.off.get<i64>((size_t)n + 1);
-    i32* low = wk.low.get<i32>(n);
-    i64* ub = wk.ub.get<i64>((size_t)n + 1);
-    i32* init = wk.init.get<i32>(n);
-    i32* gkey = wk.gkey.get<i32>(2 * (size_t)m);
-    i64* gval = wk.gval.get<i64>(2 * (size_t)m);
-    i32* wl[2];  // two sets of worklists (moving sweeps: 3 bins, refinement rounds: 3 bins x waves), stride n
-    for (int i = 0; i < 2; ++i) wl[i] = wk.wl[i].get<i32>(3 * (size_t)waves * n);
+    i32* gkey = lean ? nullptr : wk.gkey.get<i32>(2 * (size_t)m);
+    i64* gval = lean ? nullptr : wk.gval.get<i64>(2 * (size_t)m);
+    i64* goff = lean ? wk.goff.get<i64>((size_t)n + 1) : nullptr;  // the long rows' table offsets, level by level
+    // two sets of worklists (moving sweeps: 3 bins, refinement rounds: 3 bins x waves; a level's rows of a bin once per
+    // wave), and room for the aggregation's table offsets (N + 1 int64) in wl[1]
+    const size_t wl_cap = std::max<size_t>(waves, 2) * n + 2;
+    i32* wl[2];
+    for (int i = 0; i < 2; ++i) wl[i] = wk.wl[i].get<i32>(wl_cap);
     ull* lcnt = wk.lcnt.get<ull>(64);  // the resident kernels' counters
-    int* dstat = wk.dstat.get<int>(3);  // their sweeps, rounds and communities
+    int* dstat = wk.dstat.get<int>(12);  // their sweeps, rounds and communities; verbose: 4 counts at dstat + 4
     i32* seen = wk.seen.get<i32>(n);
     ull* cb = wk.cnt.get<ull>(12);  // list counts: level 0's (kept), this level's, the aggregation's
     for (auto& L : wk.lv) {
+        if (lean) break;
         L.ptr.get<i64>((size_t)n + 1);
         L.end.get<i64>(n);
         L.idx.get<i32>(m);
@@ -1899,27 +2498,37 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
         dfrm = wk.dfrm.get<i32>(n);
         dk2 = wk.dk2.get<i64>(n);
     }
-    const G g0{n, ptr, ptr + 1, idx, w0};
-    i32* l0[3];
-    run.bins(n, ptr, ptr + 1, nullptr, wk.l0, cb, l0);  // level 0's lists: kept for every iteration
 
     i32 kc = n;  // labels in com at a level's start (the host knows: n, then each level's communities)
     for (int it = 0; it < std::max(1, iterations); ++it) {
-        CK(cudaMemcpyAsync(kf, kf0, n * sizeof(i64), cudaMemcpyDeviceToDevice, s));
+        if (it > 0) {  // the vertices' weights (kf held the last level's)
+            reload(false);
+            k_kf<<<blocks((i64)n * 32, 256), 256, 0, s>>>(g0, kf);
+            CK(cudaGetLastError());
+        }
         k_iota<<<blocks(n, 256), 256, 0, s>>>(n, map);
         CK(cudaMemcpyAsync(com, q, n * sizeof(i32), cudaMemcpyDeviceToDevice, s));
         double tol = tolerance * (double)two_m / 2;
-        G g = g0;
         int cur = 0;
-        for (int lvl = 0; lvl < 100; ++lvl) {
+        G<i64> gu{};  // the aggregate graph made by the last level
+        i32 top = n;  // the last level's vertices
+        if (lean) {  // the input's long rows: their table offsets, the tables' size
+            k_tslots<<<blocks(n, 256), 256, 0, s>>>(n, ptr, nullptr, nullptr, goff);
+            CK(cudaGetLastError());
+            run.exclusive_scan(goff, (i64)n + 1);
+            const i64 slots = run.fetch(goff + n);
+            gkey = wk.gkey.get<i32>(slots);
+            gval = wk.gval.get<i64>(slots);
+        }
+        // one level on g: the input or an aggregate graph (their weights differ in type); true: the iteration ends
+        auto level = [&](const auto& g, const int lvl) -> bool {
+            using WT = std::remove_cv_t<std::remove_pointer_t<decltype(g.w)>>;
             const i32 nl = g.n;
+            top = nl;
             const double t0 = now();
             i32* lists[3];
-            const ull* lc = lvl == 0 ? cb : cb + 4;
-            if (lvl == 0)
-                for (int i = 0; i < 3; ++i) lists[i] = l0[i];
-            else
-                run.bins(nl, g.ptr, g.end, nullptr, wk.bl, cb + 4, lists);
+            const ull* lc = lvl == 0 ? cb : cb + 4;  // level 0's lists made again at every iteration (12 B per vertex)
+            run.bins(nl, g.ptr, g.end, nullptr, wk.bl, lvl == 0 ? cb : cb + 4, lists);
             CK(cudaMemsetAsync(dstat, 0, 3 * sizeof(int), s));
             CK(cudaMemsetAsync(K, 0, nl * sizeof(i64), s));
             CK(cudaMemsetAsync(sz, 0, nl * sizeof(i32), s));
@@ -1929,7 +2538,7 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
             else
                 k_level_init<<<blocks(nl, 256), 256, 0, s>>>(nl, com, kf, K, sz, aff);
             CK(cudaGetLastError());
-            MoveArgs ma{g, kf, com, K, sz, aff, gf, gkey, gval};
+            MoveArgs<WT> ma{g, kf, com, K, sz, aff, gf, gkey, gval, goff, (float)gf};
             const int L = lvl == 0 ? max_sweeps : UPPER_SWEEPS;
             CK(cudaMemsetAsync(lcnt, 0, 64 * sizeof(ull), s));
             const int z = lvl == 0 ? 0 : 1;
@@ -1945,25 +2554,31 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
                 }
                 DetLoop dlp{dorder[z], dcs[z], dncol + z, dcls[z], cflag, tgt, dfrm, dk2, nl, lcnt, tol, L, dstat, seen,
                             dstat + 2};
-                coop(k_move_det, std::max<int>(1, std::min<i64>(run.grid(nl, wk.coop_det), (nl + det_v - 1) / det_v)), ma,
+                coop(k_move_det<WT>, std::max<int>(1, std::min<i64>(run.grid(nl, wk.coop_det), (nl + det_v - 1) / det_v)), ma,
                      dlp, s);
             } else {
                 MoveLoop mlp{{lists[0], lists[1], lists[2]}, lc, {wl[0], wl[1]}, nl, lcnt, tol, L, dstat, seen, dstat + 2};
-                coop(k_move_level, run.grid(nl, wk.coop_move), ma, mlp, s);
+                coop(k_move_level<WT>, run.grid(nl, wk.coop_move), ma, mlp, s);
             }
             if (vb) CK(cudaStreamSynchronize(s));
             const double tm = now();
             // refinement (nothing to do, and the iteration ends, when no vertex moved: P has nl communities)
             i32* P = keys2;  // P: the communities (a copy of com)
             CK(cudaMemcpyAsync(P, com, nl * sizeof(i32), cudaMemcpyDeviceToDevice, s));
-            RefArgs ra{g, kf, P, K, R, pr, Kr, kw, size, cext, act, tgt, wtr, gf, theta,
-                       name(seed, (u64)it, (u64)lvl, REFINE), gkey, gval};
-            k_refine_init<<<blocks((i64)nl * 32, 256), 256, 0, s>>>(ra, nl);
+            RefArgs<WT> ra{g, kf, P, K, R, pr, Kr, kw, size, cext, act, tgt, wtr, gf, theta, 1.0 / theta,
+                       name(seed, (u64)it, (u64)lvl, REFINE), gkey, gval, goff, (float)gf, (float)(1.0 / theta)};
+            if (det)
+                k_refine_init<false><<<blocks((i64)nl * 32, 256), 256, 0, s>>>(ra, nl);
+            else
+                k_refine_init<true><<<blocks((i64)nl * 32, 256), 256, 0, s>>>(ra, nl);
             CK(cudaGetLastError());
             RefLoop rlp{{lists[0], lists[1], lists[2]}, lc, dstat + 2, {wl[0], wl[1]}, nl, waves,
                         name(seed, (u64)it, (u64)lvl, ORDER) ^ REFINE, lcnt, dstat + 1};
             CK(cudaMemsetAsync(lcnt, 0, 64 * sizeof(ull), s));
-            coop(k_refine_level, run.grid(nl, wk.coop_ref), ra, rlp, s);
+            if (det)
+                coop(k_refine_level<false, WT>, run.grid(nl, wk.coop_ref), ra, rlp, s);
+            else
+                coop(k_refine_level<true, WT>, run.grid(nl, wk.coop_ref), ra, rlp, s);
             run.number(nl, R, ren);
             // the level's one wait: sweeps, rounds, communities, parts
             CK(cudaMemcpyAsync(wk.hstat, dstat, 3 * sizeof(int), cudaMemcpyDeviceToHost, s));
@@ -1984,7 +2599,7 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
                              it, lvl, nl, det ? wk.hstat[4] : 0, sw, nP);
             if (nP == nl) {
                 if (vb) std::fprintf(stderr, ", %.4fs\n", now() - t0);
-                break;
+                return true;
             }
             if (nR == nl) {  // refinement merged nothing: aggregate on P (igraph)
                 CK(cudaMemcpyAsync(R, P, nl * sizeof(i32), cudaMemcpyDeviceToDevice, s));
@@ -2015,49 +2630,182 @@ void partition(Run& run, i32 n, const i64* ptr, const i32* idx, const W* w, i64 
             k_agg_init<<<blocks(N, 256), 256, 0, s>>>(N, off, mem, P, low, init);
             CK(cudaGetLastError());
             Lv& out = wk.lv[cur];
-            i64* optr = out.ptr.get<i64>((size_t)n + 1);
-            i64* oend = out.end.get<i64>(n);
-            i32* oidx = out.idx.get<i32>(m);
-            i64* ow = out.w.get<i64>(m);
+            i64* optr = out.ptr.get<i64>((size_t)N + 1);
+            i64* oend = out.end.get<i64>(N);
             // the new rows by their members' edges
             i32* al[3];
             run.bins(N, nullptr, nullptr, ub, wk.bl, cb + 8, al);
             CK(cudaMemcpyAsync(optr, ub, ((size_t)N + 1) * sizeof(i64), cudaMemcpyDeviceToDevice, s));
             run.exclusive_scan(optr, (i64)N + 1);
-            AggArgs aa{g, off, mem, newid, optr, oend, oidx, ow, gkey, gval};
+            i64* toff = nullptr;  // lean: the long new rows' table offsets (in wl[1], free until the next level), kept
+                                  // for the next level's long rows (a row's edges are at most its upper bound)
+            i64 oslots = m;
+            // lean: the long new rows' tables in batches of rows whose tables start within tbatch slots of each other
+            // (agg_slots(), at least the largest table), so the tables take at most tbatch + the largest table's
+            // slots whatever the level (t50m's level 2 wanted 1.17 G slots at once, 14 GB: docs/experiments.md 67);
+            // with the input released (memory is short) batches of a 16th of that
+            i64 nb = 1, tbatch = 0;
+            if (lean) {
+                toff = (i64*)wl[1];  // N + 1 <= wl_cap / 2
+                k_tslots<<<blocks(N, 256), 256, 0, s>>>(N, nullptr, nullptr, ub, toff);
+                CK(cudaGetLastError());
+                {  // the largest table, before the scan
+                    size_t tb = 0;
+                    CK(cub::DeviceReduce::Max(nullptr, tb, toff, (i64*)nullptr, N, s));
+                    char* t = wk.tmp.get<char>(tb + 64);
+                    i64* mx = (i64*)(t + ((tb + 15) / 16) * 16);
+                    CK(cub::DeviceReduce::Max(t, tb, toff, mx, N, s));
+                    CK(cudaMemcpyAsync(wk.hstat64 + 2, mx, sizeof(i64), cudaMemcpyDeviceToHost, s));
+                }
+                run.exclusive_scan(toff, (i64)N + 1);
+                CK(cudaMemcpyAsync(wk.hstat64, optr + N, sizeof(i64), cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(wk.hstat64 + 1, toff + N, sizeof(i64), cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+                oslots = wk.hstat64[0];
+                const i64 all = wk.hstat64[1], big = wk.hstat64[2];
+                // (ELG_BIG_SMEM=0: one batch)
+                tbatch = big_smem ? std::max(release ? agg_slots() / 16 : agg_slots(), big) : all;
+                const i64 slots = all <= tbatch + big ? all : tbatch + big;
+                nb = all <= slots ? 1 : (all + tbatch - 1) / tbatch;
+                if (release) {  // the output buffer's old graph (two levels down) is spent: its room to the tables first,
+                                // the output then sized exactly (tall on the L40S: level 2's tables found level 1's
+                                // 2.07 G edges, 23.7 GB, still there: docs/experiments.md 69)
+                    CK(cudaStreamSynchronize(s));
+                    out.idx.release();
+                    out.w.release();
+                }
+                gkey = wk.gkey.get<i32>(slots);
+                gval = wk.gval.get<i64>(slots);
+            }
+            // exact sizes (lean only): the new rows counted first, then written at their exact places, when the upper
+            // bounds' arrays would not fit, or with the input released (or ELG_EXACT=1; 0: never); the short rows'
+            // tables are made twice. Released: the next level's tables are not in the rule below (t5m in 6 GB with
+            // 2 GB taken went out at level 2's tables after its level 1 at the bound: docs/experiments.md 68)
+            bool exact = false;
+            if (lean) {
+                exact = exact_env > 0 || (exact_env < 0 && release);
+                if (exact_env < 0 && !exact) {
+                    size_t fr = 0, tot = 0;
+                    CK(cudaMemGetInfo(&fr, &tot));
+                    // ... nor leave room for the next level's: it goes to the other buffer (now this level's
+                    // graph, or empty at level 0), at most this one's edges (tall's level 0 at its bound took the
+                    // room level 1 then needed: docs/experiments.md 68)
+                    const Lv& nxt = wk.lv[cur ^ 1];
+                    const size_t have = fr + out.idx.cap + out.w.cap, e = (size_t)oslots * (sizeof(i32) + sizeof(i64));
+                    const size_t more = e > nxt.idx.cap + nxt.w.cap ? e - nxt.idx.cap - nxt.w.cap : 0;
+                    exact = e + more + ((size_t)256 << 20) > have;
+                }
+            }
+            if (exact) CK(cudaMemsetAsync(optr, 0, ((size_t)N + 1) * sizeof(i64), s));  // the counts, then their scan
+            AggArgs<WT> aa{g, off, mem, newid, optr, oend, exact ? nullptr : out.idx.get<i32>(oslots),
+                           exact ? nullptr : out.w.get<i64>(oslots), gkey, gval, toff, exact ? optr : nullptr};
+            aa.nnew = N;
             const int ga = (int)std::min<i64>(wk.coop_move, N);  // grid-stride over the lists
-            k_agg_warp<<<std::min<int>(ga, blocks(N, WARPS)), WARPS * 32, 0, s>>>(aa, al[0], cb + 8, ub);
-            k_agg_block<<<ga, BLOCK_T, 0, s>>>(aa, al[1], cb + 9, ub);
-            // long rows: (row, chunk) pairs in wl[0] (count cb[7]; at most N + 2m / AGG_CHUNK of them, wl holds 6n
-            // ints), member vertices in seen (count cb[3])
-            int2* pairs = (int2*)wl[0];
-            CK(cudaMemsetAsync(cb + 3, 0, sizeof(ull), s));
-            CK(cudaMemsetAsync(cb + 7, 0, sizeof(ull), s));
-            k_agg_big_pairs<<<blocks(N, 256), 256, 0, s>>>(al[2], cb + 10, ub, pairs, cb + 7);
-            k_agg_big_clear<<<wk.coop_move, BLOCK_T, 0, s>>>(aa, pairs, cb + 7, ub);
-            i32* bigm = wk.seen.get<i32>(n);
-            k_agg_big_list<<<blocks(nl, 256), 256, 0, s>>>(nl, newid, ub, bigm, cb + 3);
-            k_agg_big_add<<<std::min<int>(wk.coop_move, blocks(nl, WARPS)), BLOCK_T, 0, s>>>(aa, bigm, cb + 3, ub);
-            k_agg_big_out<<<wk.coop_move, BLOCK_T, 0, s>>>(aa, pairs, cb + 7, ub);
+            auto short_rows = [&](auto cnt) {
+                k_agg_warp<decltype(cnt)::value><<<std::min<int>(ga, blocks(N, WARPS)), WARPS * 32, 0, s>>>(aa, al[0],
+                                                                                                         cb + 8, ub);
+                k_agg_block<decltype(cnt)::value><<<ga, BLOCK_T, 0, s>>>(aa, al[1], cb + 9, ub);
+            };
+            if (exact)
+                short_rows(std::true_type{});
+            else
+                short_rows(std::false_type{});
+            // long rows: (row, chunk) pairs (count cb[7]) in wl[0] when it holds them (wl_cap ints), member vertices
+            // in seen (count cb[3])
+            const i64 npairs = (i64)N + 2 * m / AGG_CHUNK + 1;  // at most (every level has at most m edges)
+            int2* pairs = npairs <= (i64)(wl_cap / 2) ? (int2*)wl[0] : wk.pairs.get<int2>(npairs);
+            auto batch = [&](i64 b) {  // batch b's long rows: their pairs, their tables cleared and filled
+                const i64 lo = nb > 1 ? b * tbatch : 0;
+                aa.tbase = lo;
+                CK(cudaMemsetAsync(cb + 3, 0, sizeof(ull), s));
+                CK(cudaMemsetAsync(cb + 7, 0, sizeof(ull), s));
+                k_agg_big_pairs<<<blocks(N, 256), 256, 0, s>>>(al[2], cb + 10, ub, pairs, cb + 7, nb > 1 ? toff : nullptr,
+                                                               lo, lo + tbatch);
+                k_agg_big_clear<<<wk.coop_move, BLOCK_T, 0, s>>>(aa, pairs, cb + 7, ub);
+                if (big_smem) {
+                    k_agg_big_fill<<<wk.coop_move, BLOCK_T, 0, s>>>(aa, pairs, cb + 7, ub);
+                } else {
+                    i32* bigm = wk.seen.get<i32>(n);
+                    k_agg_big_list<<<blocks(nl, 256), 256, 0, s>>>(nl, newid, ub, bigm, cb + 3);
+                    k_agg_big_add<<<std::min<int>(wk.coop_move, blocks(nl, WARPS)), BLOCK_T, 0, s>>>(aa, bigm, cb + 3, ub);
+                }
+            };
+            auto big_out = [&] { k_agg_big_out<<<wk.coop_move, BLOCK_T, 0, s>>>(aa, pairs, cb + 7, ub); };
+            if (exact) {
+                for (i64 b = 0; b < nb; ++b) {
+                    batch(b);
+                    k_agg_big_count<<<wk.coop_move, BLOCK_T, 0, s>>>(aa, pairs, cb + 7, ub);
+                }
+                run.exclusive_scan(optr, (i64)N + 1);
+                oslots = run.fetch(optr + N);
+                aa.oidx = out.idx.get<i32>(oslots);
+                aa.ow = out.w.get<i64>(oslots);
+                aa.ocnt = nullptr;
+                short_rows(std::false_type{});
+                if (nb == 1) {  // the tables as counted
+                    k_agg_big_start<<<std::min<unsigned>(1024, blocks(N, 256)), 256, 0, s>>>(pairs, cb + 7, optr, oend);
+                    big_out();
+                } else {  // filled again, batch by batch (the clearing sets oend from the exact optr)
+                    for (i64 b = 0; b < nb; ++b) {
+                        batch(b);
+                        big_out();
+                    }
+                }
+            } else {
+                for (i64 b = 0; b < nb; ++b) {
+                    batch(b);
+                    big_out();
+                }
+            }
+            if (lean) {  // the new graph's long rows: tables of 2 slots per edge for its moves (an upper bound's
+                         // tables were up to 3 times that: t50m's level 3)
+                k_tslots<<<blocks(N, 256), 256, 0, s>>>(N, optr, oend, nullptr, goff);
+                CK(cudaGetLastError());
+                run.exclusive_scan(goff, (i64)N + 1);
+                const i64 slots = run.fetch(goff + N);
+                gkey = wk.gkey.get<i32>(slots);
+                gval = wk.gval.get<i64>(slots);
+            }
             k_map<<<blocks(n, 256), 256, 0, s>>>(n, map, newid);
             CK(cudaMemcpyAsync(com, init, N * sizeof(i32), cudaMemcpyDeviceToDevice, s));
             std::swap(kf, kfn);
             CK(cudaGetLastError());
-            if (vb) CK(cudaStreamSynchronize(s));
+            ull vs[4] = {0, 0, 0, 0};
+            if (vb) {
+                ull* o = (ull*)(dstat + 4);
+                CK(cudaMemsetAsync(o, 0, 4 * sizeof(ull), s));
+                k_vstat<<<blocks(std::max(nl, N), 256), 256, 0, s>>>(nl, g.ptr, g.end, N, ub, optr, oend, o);
+                CK(cudaMemcpyAsync(vs, o, sizeof vs, cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+            }
             tol /= tolerance_drop;
             const double ta = now();
             tagg += ta - tr;
             if (vb)
-                std::fprintf(stderr, ", %d rounds, %d parts, %.4fs (colour %.4f, move %.4f, refine %.4f, aggregate %.4f)\n",
-                             rounds, nR, ta - t0, tc - t0, tm - tc, tr - tm, ta - tr);
-            g = G{N, optr, oend, oidx, ow};
+                std::fprintf(stderr,
+                             ", %d rounds, %d parts, %.4fs (colour %.4f, move %.4f, refine %.4f, aggregate %.4f); edges "
+                             "%llu, in long rows %llu, aggregation tables %llu, new %llu\n",
+                             rounds, nR, ta - t0, tc - t0, tm - tc, tr - tm, ta - tr, vs[0], vs[1], vs[2], vs[3]);
+            gu = G<i64>{N, optr, oend, aa.oidx, aa.ow, 1.0};
+            top = N;
             kc = nP;
             cur ^= 1;
+            return false;
+        };
+        for (int lvl = 0; lvl < 100; ++lvl) {
+            if (lvl == 0 ? level(g0, 0) : level(gu, lvl)) break;
+            if (lvl == 0 && release && hidx) {  // (no hidx: the input is read from the host where it is)
+                CK(cudaStreamSynchronize(s));
+                wk.in_idx.release();
+                wk.in_w.release();
+                gone = true;
+            }
         }
         k_gather<<<blocks(n, 256), 256, 0, s>>>(n, com, map, q);
         CK(cudaGetLastError());
-        st.top = g.n;
+        st.top = top;
     }
+    reload(true);  // for the connected pieces
     if (vb) std::fprintf(stderr, "eca-leiden-gpu: move %.4f, refine %.4f, aggregate %.4f\n", tmove, tref, tagg);
 }
 
@@ -2087,6 +2835,15 @@ __attribute__((visibility("default"))) int elg_usable() {
     return 0;
 }
 
+// GPU `device` becomes the calling thread's current GPU (cudaSetDevice): 0, or -1 with elg_error()
+__attribute__((visibility("default"))) int elg_set_device(int device) {
+    const cudaError_t e = cudaSetDevice(device);
+    if (e == cudaSuccess) return 0;
+    last_error = cudaGetErrorString(e);
+    cudaGetLastError();
+    return -1;
+}
+
 __attribute__((visibility("default"))) void* elg_work_new() {
     try {
         return new ElgWork;
@@ -2095,6 +2852,34 @@ __attribute__((visibility("default"))) void* elg_work_new() {
     }
 }
 __attribute__((visibility("default"))) void elg_work_free(void* w) { delete static_cast<ElgWork*>(w); }
+
+// A host array pinned and mapped for the call (cudaHostRegister): copies from it run at the bus's speed (L40S 24.9 GB/s
+// against 10.3 from pageable memory) and kernels can read it where it is (24.9 GB/s); undone after the stream's work
+struct HostPin {
+    cudaStream_t s = nullptr;
+    void* p = nullptr;
+    bool pin(cudaStream_t st, const void* q, size_t bytes) {
+        if (p) return true;
+        if (cudaHostRegister(const_cast<void*>(q), bytes, cudaHostRegisterMapped) != cudaSuccess) {
+            cudaGetLastError();  // read-only memory (a memory-mapped file), or the OS would not lock it: pageable copies
+            return false;
+        }
+        s = st;
+        p = const_cast<void*>(q);
+        return true;
+    }
+    const void* dev() const {
+        void* d = nullptr;
+        CK(cudaHostGetDevicePointer(&d, p, 0));
+        return d;
+    }
+    ~HostPin() {
+        if (!p) return;
+        cudaStreamSynchronize(s);
+        cudaHostUnregister(p);
+        cudaGetLastError();
+    }
+};
 
 // n vertices, symmetric CSR (ptr: n+1 int64 offsets, idx int32, w float32 (wdouble 0) or float64 (1)); on_device:
 // the three arrays are device pointers (else host). out: n int32 labels on the host, 0 = the largest community.
@@ -2124,25 +2909,97 @@ __attribute__((visibility("default"))) int elg_leiden(int n, const std::int64_t*
         else
             m = ptr[n];
         const size_t ws = wdouble ? sizeof(double) : sizeof(float);
+        // A host input's idx and w leave the GPU between its levels when the call runs out of memory with them there
+        // (then it runs again so, from the start: the same labels; pinned, for the copies back); when that runs out
+        // too, they stay on the host and level 0 reads them there (mapped). ELG_RELEASE_INPUT=1 / 2: released / mapped
+        // from the start, 0 never
+        static const char* rel_s = std::getenv("ELG_RELEASE_INPUT");
+        static const int rel_env = rel_s && *rel_s ? std::atoi(rel_s) : -1;
+        // per GPU in this process, not per Workspace (a call without one makes a new one): host inputs of this many
+        // edges and more start released (mapped), a call of that size ran out of memory without (0: none)
+        static std::atomic<i64> release_from[64], mapped_from[64];
+        std::atomic<i64>& rf = release_from[wk.device & 63];
+        std::atomic<i64>& mf = mapped_from[wk.device & 63];
+        const i64 rf0 = rf.load(), mf0 = mf.load();
+        int mode = on_device || rel_env == 0 ? 0 : rel_env > 0 ? std::min(rel_env, 2)
+                   : mf0 > 0 && m >= mf0     ? 2
+                   : rf0 > 0 && m >= rf0     ? 1
+                                             : 0;
+        HostPin pi, pw;
+        if (!on_device && mode == 2 && !(pi.pin(s, idx, m * sizeof(i32)) && pw.pin(s, w, m * ws))) mode = 1;
+        if (!on_device && mode == 1) {
+            pi.pin(s, idx, m * sizeof(i32));
+            pw.pin(s, w, m * ws);
+        }
         if (!on_device) {
             i64* a = wk.in_ptr.get<i64>((size_t)n + 1);
-            i32* b = wk.in_idx.get<i32>(m);
-            char* c = wk.in_w.get<char>(m * ws);
             CK(cudaMemcpyAsync(a, ptr, ((size_t)n + 1) * sizeof(i64), cudaMemcpyHostToDevice, s));
-            CK(cudaMemcpyAsync(b, idx, m * sizeof(i32), cudaMemcpyHostToDevice, s));
-            CK(cudaMemcpyAsync(c, w, m * ws, cudaMemcpyHostToDevice, s));
             dptr = a;
-            didx = b;
-            dw = c;
+            if (mode == 2) {
+                didx = (const i32*)pi.dev();
+                dw = pw.dev();
+            } else {
+                i32* b = wk.in_idx.get<i32>(m);
+                char* c = wk.in_w.get<char>(m * ws);
+                CK(cudaMemcpyAsync(b, idx, m * sizeof(i32), cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(c, w, m * ws, cudaMemcpyHostToDevice, s));
+                didx = b;
+                dw = c;
+            }
         }
         Run run(wk);
         Stats st;
-        if (wdouble)
-            partition(run, n, dptr, didx, (const double*)dw, m, resolution, iterations, seed, randomness, tolerance,
-                      tolerance_drop, max_sweeps, deterministic != 0, st);
-        else
-            partition(run, n, dptr, didx, (const float*)dw, m, resolution, iterations, seed, randomness, tolerance,
-                      tolerance_drop, max_sweeps, deterministic != 0, st);
+        for (auto& L : wk.lv) L.idx.spill = L.w.spill = mode == 2;
+        auto go = [&] {  // mode 1: released (copied back from the host), 2: read on the host (mapped), the aggregate
+            st = Stats{};  // graphs too when the GPU has no room for them
+            const bool rel = mode > 0;
+            const i32* hi = mode == 1 ? idx : nullptr;
+            if (wdouble)
+                partition(run, n, dptr, didx, (const double*)dw, m, resolution, iterations, seed, randomness, tolerance,
+                          tolerance_drop, max_sweeps, deterministic != 0, st, hi, (const double*)w, rel);
+            else
+                partition(run, n, dptr, didx, (const float*)dw, m, resolution, iterations, seed, randomness, tolerance,
+                          tolerance_drop, max_sweeps, deterministic != 0, st, hi, (const float*)w, rel);
+        };
+        for (;;) {
+            try {
+                go();
+                break;
+            } catch (const CudaError& e) {
+                if (on_device || mode == 2 || rel_env >= 0 || std::strncmp(e.what(), "out of GPU memory", 17) != 0)
+                    throw;
+                CK(cudaStreamSynchronize(s));
+                if (mode == 0) {
+                    pi.pin(s, idx, m * sizeof(i32));
+                    pw.pin(s, w, m * ws);
+                } else {  // the input stays on the host: the GPU's copy and the aggregate buffers go
+                    if (!(pi.pin(s, idx, m * sizeof(i32)) && pw.pin(s, w, m * ws))) throw;
+                    wk.in_idx.release();
+                    wk.in_w.release();
+                    for (auto& L : wk.lv) {
+                        L.idx.release();
+                        L.w.release();
+                    }
+                    didx = (const i32*)pi.dev();
+                    dw = pw.dev();
+                    for (auto& L : wk.lv) L.idx.spill = L.w.spill = true;
+                }
+                if (verbosity() > 0)
+                    std::fprintf(stderr, "eca-leiden-gpu: %s; again with the input %s\n", e.what(),
+                                 mode == 0 ? "off the GPU above level 0" : "read on the host");
+                ++mode;
+                std::atomic<i64>& f = mode == 1 ? rf : mf;
+                const i64 f0 = f.load();
+                if (f0 == 0 || m < f0) f.store(m);  // (also when this attempt fails: it would again)
+            }
+        }
+        for (auto& L : wk.lv)  // host memory is not kept for the next call
+            for (Buf* b : {&L.idx, &L.w})
+                if (b->host) b->release();
+        if (!on_device && mode < 2) {  // where the input is now (released: copied back to new places)
+            didx = (const i32*)wk.in_idx.p;
+            dw = wk.in_w.p;
+        }
         if (verbosity() > 0) CK(cudaStreamSynchronize(s));
         const double tp = now();
         i32* pc = wk.piece.get<i32>(n);

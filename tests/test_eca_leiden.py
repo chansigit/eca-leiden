@@ -213,3 +213,16 @@ def test_communities_connected(det):
     a = knn_graph(3000, 5)
     for r in (0.5, 2.0, 10.0, 50.0):
         assert connected(a, el.leiden(a, r, num_threads=4, deterministic=det)), r
+
+
+def test_import_keeps_cpu_mask():
+    """OMP_PROC_BIND set: loading the core (libgomp) must not leave the process on one CPU"""
+    import os
+    import subprocess
+    import sys
+    if not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2:
+        pytest.skip("needs two CPUs")
+    code = "import os; a = os.sched_getaffinity(0); import eca_leiden; print(a == os.sched_getaffinity(0))"
+    env = dict(os.environ, OMP_PROC_BIND="close")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "True"

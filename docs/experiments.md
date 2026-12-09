@@ -1783,3 +1783,568 @@ bad_array_new_length).
   gave 2,492 in 1 of 12 calls, its CPU (8 threads) 10 of 10 right; with the fix 12 of 12 and 10 of 10, CPU and GPU
   the same labels. Dev A30: the whole suite passes, deterministic labels on heart360, t1m and LiveJournal as before
   (`mem/check9.sh`).
+- The scale branch had the same fix (`pkg/k16`, `det-fix.sbatch` -> `det-fix-55021027`): 12 GPU calls on LiveJournal
+  on one L40S, all 2,491 communities with the same labels, and the CPU build at 8 and 3 threads the same labels.
+
+## 60. Scale, step 0: the graph ladder and the single-GPU baselines on the L40S (`runs/eca-leiden-scale-20261206`: `tahoe_fit.py`, `tahoe_project.py`, `tahoe_graph.py`, `graphs-*.sbatch`, `snap_npz.py`; `ladder_gpu.py`, `ladder-gpu.sbatch` -> `ladder-gpu-54970386.jsonl` (eca-leiden 0.2.1, cuGraph 25.12), `ladder-gpu-54975634.jsonl` (rsc #837 f36aa03), `mem-<job>.csv`)
+
+Owner 2026-12-06: eca-leiden at 1 to 100 million cells, then several GPUs (plan `lucky-crafting-axolotl`). Step 0 is
+the graphs and where everyone stands on one GPU.
+
+- Graphs (`data/<tag>.npz`: int64 ptr, int32 idx, float32 w, symmetric, no diagonal; "stored" counts both
+  directions). Tahoe-100M: each file normalised + log1p, 2,000 HVGs and eca-pca's 50 PCs fitted on 2 million random
+  cells, every cell projected; files in a fixed random order until the size is reached (each size holds the smaller
+  ones); k = 15 counting the cell (scanpy's n_neighbors); exact (cuVS brute force) up to 5.5 million cells, IVF-Flat
+  above (4 sqrt(n) lists, 64 probes, recall against exact on 20,000 random cells); connectivities by eca_umap's
+  fuzzy_graph (sc.pp.neighbors' weights).
+
+  | graph | vertices | stored edges | kNN |
+  |---|---|---|---|
+  | heart360 (section 31) | 360,570 | 8,348,016 | exact |
+  | t1m | 1,067,882 | 25,818,928 | exact, 31 s |
+  | t5m | 5,018,300 | 123,595,478 | exact, 728 s |
+  | t10m | 10,014,612 | 248,418,648 | IVF-Flat, recall 0.9975, 147 s |
+  | t20m | 20,048,586 | 500,634,024 | IVF-Flat, recall 0.9961, 455 s on an L40S |
+  | t50m | 50,065,894 | 1,259,161,664 | IVF-Flat, recall 0.9922, 1,796 s on an L40S |
+  | tall | 95,624,334 | 2,415,262,794 | IVF-Flat on an 80 GB H100 (the L40S's 46 GB ran out: list growth), recall 0.9890, 1,271 s; fuzzy_graph 103 s on the CPU (section 67) |
+  | SNAP com-LiveJournal | 3,997,962 | 69,362,378 | |
+  | SNAP com-Orkut | 3,072,441 | 234,370,166 | |
+  | SNAP com-Friendster | 65,608,366 | 3,612,134,270 | (above 2^31 stored edges) |
+
+- L40S, input already on the GPU (CuPy CSR; cuGraph: its Graph built once, apart), seed 0, a warm-up then best of 3,
+  synchronised. eca-leiden 0.2.1 runs its default_iterations (2 below r 1, 3 from r 1); rsc #837 is timed at the
+  same count ("it3" at r 1 and 2, "it2" at r 0.5) and at its own default 2. Seconds, modularity Q:
+
+  | graph, r 1 | eca fast | eca det | rsc it3 | rsc it2 | cuGraph |
+  |---|---|---|---|---|---|
+  | heart360 | 0.034 (0.8241) | 0.081 (0.8219) | 0.030 (0.8220) | 0.022 (0.8217) | 0.533 (0.8149) |
+  | t1m | 0.075 (0.9632) | 0.121 (0.9632) | 0.058 (0.9633) | 0.042 (0.9633) | 1.525 (0.9618) |
+  | t5m | 0.434 (0.9656) | 0.583 (0.9656) | 0.318 (0.9656) | 0.233 (0.9656) | 7.249 (0.9649) |
+  | t10m | 1.137 (0.9661) | 1.405 (0.9661) | 0.875 (0.9661) | 0.651 (0.9661) | 16.32 (0.9639) |
+  | LiveJournal | 0.318 (0.7713) | 1.591 (0.7677) | 0.255 (0.7733) | 0.186 (0.7730) | 4.326 (0.7476) |
+  | Orkut | 1.062 (0.6927) | 5.659 (0.6919) | 0.647 (0.6847) | 0.470 (0.6845) | 12.53 (0.6609) |
+
+  At r 0.5 (both 2 iterations): t10m eca fast 0.841 against rsc 0.660, Orkut 0.725 (Q 0.7573) against 0.458
+  (0.7789; eca det 0.7788). At equal iterations rsc #837 is 1.13-1.64 times faster than our fast mode on every graph;
+  the gap grows with the graph (t1m 1.29, t10m 1.30, Orkut 1.64). Quality is the same on the cell graphs; on Orkut
+  r 0.5 our fast mode is 0.02 below (its deterministic mode is level). cuGraph is 14-20 times slower than either,
+  with lower Q.
+- Peak GPU memory (nvidia-smi every 100 ms over each graph's window, the input included; cuGraph's RMM pool only
+  grows, so its figure is the high-water mark so far): t10m eca 18,879 MiB, rsc 10,959, cuGraph <= 33,211; Orkut
+  15,763 / 12,191 / 33,211; t5m 9,645 / 5,735 / 16,825; LiveJournal 6,003 / 4,427 / 8,631; t1m 2,453 / 1,949 /
+  2,487. Ours: 56 B per stored edge in the Workspace (fixed-point copy of the weights 8, global aggregation tables
+  24 sized at 2 slots per edge, the two coarse-level buffers 24 sized at level 0) + about 262 B per vertex, then the
+  caller's input (8 B/edge with float32 weights). rsc's reads the input in place, sizes coarse levels as int32 + float32 (8 B/edge),
+  aliases its vertex arrays by phase (~135 B/vertex).
+- rsc #837's design, read for the comparison (not copied): short rows (<= 32) with `__match_any_sync` instead of a
+  table, 4 sub-rounds per sweep, sweep caps by level, CUDA graphs with while nodes, a one-pass greedy-forest
+  refinement with beta 0 (our section 36 rejected forest refinement on quality), a V-cycle, connected pieces by
+  ECL-CC.
+- Where our time goes (dev A30 slice, t1m fast, ECA_LEIDEN_VERBOSE): 0.634 s = move 0.208, refinement 0.248 (40 %),
+  aggregation 0.136; in iterations 1-2 the level-0 refinement takes 0.056 s against its move's 0.012. Level 1 keeps
+  0.68 of the input's edges.
+
+## 61. Scale, step 1: device memory (`runs/eca-leiden-scale-20261206/mem`: `memstat.py`, `lean_check.py`, `lean.sh` -> `lean-1.log`, `check2.sh` -> `check2-1.log`, `check2-2.log`, `check2-3.log`, `check3.sh` -> `check3-1.log`; snapshots `pkg/s1`, `s2`, `s3` with `changes.diff`)
+
+Before (0.2.1): the Workspace held 56 B per stored input edge + about 262 B per vertex, then the caller's input.
+Every change below gives the same deterministic labels as before it (heart360, t1m, LiveJournal at r 1, seed 0;
+labels compared byte for byte with `lab-lean0-*`) and the GPU suite passes with the new sizes forced on and off;
+memory is the Workspace's device memory after a call on host input (so the input's device copy, 8 B per edge with
+float32 weights, is in it), on the dev A30 slice.
+
+| change | heart360 fast / det | t1m fast / det | LiveJournal fast / det |
+|---|---|---|---|
+| 0.2.1 (lean0) | 81.4 / 84.2 B/edge | 79.0 / 81.4 | 81.1 / 83.5 |
+| aggregate sizes read back per level (lean1) | 57.5 / 60.3 | 55.0 / 57.5 | 56.7 / 59.1 |
+| + level 0 read in place, rowsum scratch shared, worklists by bin size (prune) | 47.5 / 50.7 | 45.2 / 48.2 | 46.4 / 49.3 |
+| + aggregation arrays in the refinement's (alias) | 45.5 / 48.7 | 43.5 / 46.4 | 44.4 / 47.3 |
+
+- Lean sizes (from 2^26 input edges by default, `ELG_LEAN=0/1` forces): the global aggregation tables were set aside
+  at 2 slots per input edge (24 B/edge) and both coarse-level buffers at the input's size (24 B/edge). Now the
+  input's long rows (over BLOCK_DEG) get table slots by a scan once per iteration, and each aggregation reads back
+  its upper-bound row total and its long rows' slot total (one host round trip per level) and sizes the level's
+  arrays and the tables to them. Time unchanged on the A30 (t1m fast 0.652 -> 0.656 s, det 0.784 -> 0.786).
+- Level 0 read in place: the fixed-point copy of the input's weights (8 B/edge) is gone; the kernels are templates
+  on the weight type and convert each weight as they read it (`G<W>::wt`, the same integer `k_fixed` made). Short
+  rows (<= 32 edges, one per lane) go by `__match_any_sync` instead of a warp table in moving and refinement, the
+  sums, gains, draws and ties as before (time -2 to -4 % on the A30, labels identical). A stay bound skips the slot
+  scan when no move can gain: (weight out of the own community - weight to it) - gamma k_u (0 - K_d) <= 0 bounds
+  every candidate's gain from above (the rounding of each step is monotone). The row-sum scratch of the fast mode
+  and the deterministic mode's largest-weight cell live in `kfn` (free until the first aggregation).
+- Worklists: the two sets held 3 bins x waves lists of n entries each (48 B/vertex); a bin's list never outgrows its
+  first one (every row of the level of that length), and a refinement list (bin, wave) never outgrows the bin, so
+  bins now sit one after the other: (waves, 2) x n + 2 entries per set (16 B/vertex), the aggregation's table
+  offsets (N + 1 int64) still fitting in the second set.
+- The aggregation's arrays (members, first members, offsets, upper bounds, the new numbering, the start labels) and
+  the final numbering's live in the refinement's (pairs, part totals, part weights, weights to the target), dead from
+  the aggregation on: `k_refine_init` sets them again at the next level and the weight to the target is written
+  before it is read. -32 to -43 B/vertex.
+- Exact sizes (`check3-1.log`): the coarse levels were sized at the upper bound of their rows (the sum of the members'
+  degrees), so level 1 held room for all input edges though 0.68 of them remain (t1m: 25.8 M -> 17.6 M). With
+  `ELG_EXACT=1` the aggregation first counts each new row's entries (the short rows' tables are made twice; the long
+  rows' global tables are filled once and counted), scans the counts and writes at the exact places: heart360 fast /
+  det 38.7 / 42.0 B/edge, t1m 35.0 / 38.1, LiveJournal 35.9 / 38.9 (-8 to -9 B/edge), labels identical, but time
+  +12 to +16 % (t1m fast 0.645 -> 0.748 s, det 0.773 -> 0.868; LiveJournal fast 2.17 -> 2.53). So it is a capacity
+  mode: by default (lean sizes only) an aggregation takes it only when its upper-bound arrays would not fit in the
+  free device memory plus what the level's buffer already holds (256 MiB kept spare); `ELG_EXACT=0` never.
+
+## 62. Scale, step 1: resident blocks per SM (`runs/eca-leiden-scale-20261206`: `build_variants.sh` -> `pkg/k<N>/` with `ptxas.log`; `mem/check4.sh` -> `mem/check4-1.log`, `check4-2.log`; `ab-gpu.sbatch` with `PKGS`)
+
+The A30's time split (section 60) left move and refinement each about a third, and their kernels latency-bound. ptxas
+(CUDA 12.4, sm_89): `k_move_level` 74 registers and 25.2 KB of shared memory per 256-thread block, `k_refine_level`
+63 and 25.7 KB, the aggregation kernels 30-34 and 24.6 KB. On an L40S (64 K registers, 100 KB shared memory per SM)
+that is 3 resident blocks of the move kernel (registers and shared memory both), 3 of refinement and 4 of
+aggregation, out of 6 the threads allow; on an H100 (228 KB) the registers alone hold it at 3. Build-time knobs
+(defaults unchanged): `ELG_WARP_DEG` / `ELG_BLOCK_DEG` (row lengths of the warp and block paths), `ELG_WARP_CAP` /
+`ELG_BLOCK_CAP` (their tables' slots, a row's table being the smallest power of 2 from twice its length, capped there;
+ties go to the smallest community, so the size never changes a result), `ELG_MIN_BLOCKS` (`__launch_bounds__` of the
+move, deterministic move and refinement kernels: registers capped so that many blocks fit).
+
+- Row lengths (stored edges per row): the cell graphs are 83-85 % rows of <= 32 (short path, no table), 13 % of
+  33-64, 3-3.5 % of 65-128 (8-11 % of the edges), 0.4-0.6 % longer; LiveJournal and Orkut have long tails (Orkut: 48 %
+  of its edges in rows over 128).
+- Dev A30 slice (1g.6gb), input on the GPU, r 1, best of 3 over two rounds; every variant: GPU suite 17 passed,
+  deterministic labels identical to 0.2.1's on heart360, t1m and LiveJournal. Fast / det seconds:
+
+  | build | WARP_DEG/CAP, BLOCK_DEG/CAP, MIN | ptxas sm_89 move / refine | heart360 | t1m | LiveJournal |
+  |---|---|---|---|---|---|
+  | k8 (= k0, defaults) | 128/256, 1024/2048, 1 | 74 r / 63 r, no spill | 0.210 / 0.279 | 0.646 / 0.742 | 2.249 / 3.430 |
+  | k1 | 64/128, 512/1024, 1 | as k0, 12.3 KB | 0.254 / 0.323 | 0.769 / 0.866 | 2.604 / 3.640 |
+  | k3 | 64/128, 512/1024, 4 | 64 r / 64 r, no spill | 0.221 / 0.314 | 0.691 / 0.839 | 2.367 / 3.576 |
+  | k4 | 64/128, 512/1024, 5 | 48 r / 48 r, <= 76 B spill | 0.202 / 0.301 | 0.628 / 0.800 | 2.158 / 3.452 |
+  | k2 | 64/128, 512/1024, 6 | 40 r / 40 r, 100 / 28 B spill | 0.190 / 0.294 | 0.600 / 0.779 | 2.057 / 3.393 |
+  | k7 | 96/128, 768/1024, 1 | 74 r / 63 r, 12.3 KB | 0.217 / 0.286 | 0.674 / 0.765 | 2.331 / 3.459 |
+  | k6 | 96/128, 768/1024, 5 | 48 r / 48 r, 76 / 0 B spill | 0.176 / 0.267 | 0.559 / 0.708 | 1.973 / 3.253 |
+  | k5 | 96/128, 768/1024, 6 | 40 r / 40 r, 100 / 28 B spill | 0.166 / 0.261 | 0.537 / 0.692 | 1.874 / 3.200 |
+
+  More resident blocks pay even with spills (k1 -> k3 -> k4 -> k2). Halving the thresholds with the tables (k1)
+  lost 15-19 %: the 65-128-edge rows (a tenth of the edges) went to a whole block each. Keeping rows up to 96 on a
+  warp with a 128-slot table (load <= 0.75; k7) costs little, and with 6 blocks (k5) the fast mode is 17-21 % and the
+  deterministic mode 7 % faster on the A30. The A30 has 164 KB of shared memory per SM, so the table size alone
+  (k7) does not help there; the L40S and H100 (below) decide.
+
+## 63. Scale, step 2a: `gpu.leiden_many` over several GPUs (`runs/eca-leiden-scale-20261206`: `mgpu.py`, `mgpu.sbatch` -> `mgpu-55007753.log`, `mgpu-55007753.jsonl`, `mem-55007753.csv`; package `pkg/s2`)
+
+`leiden_many(adjacency, resolutions, devices=...)`: the graph checked once on its home GPU, copied once to each other
+device, one thread per device with its own Workspace taking resolutions from a shared queue (highest first).
+
+- L40S, 8 resolutions (0.25-2.0) per call, seed 0, the time of the whole call after a warm-up. Slurm split the
+  `-G 4` request over two nodes (3 + 1 GPUs: the scripts now ask `-N 1`), so 1 and 2 GPUs only. GPU suite with all
+  GPUs visible: 16 passed. Every resolution's deterministic labels equal the single call's.
+
+  | graph, input | 1 GPU fast / det | 2 GPUs fast / det | speed-up |
+  |---|---|---|---|
+  | t1m, CuPy | 0.563 / 0.882 | 0.328 / 0.488 | 1.72 / 1.81 |
+  | t5m, CuPy | 3.187 / 4.255 | 1.732 / 2.256 | 1.84 / 1.89 |
+  | t10m, CuPy | 8.117 / 10.17 | 4.339 / 5.396 | 1.87 / 1.88 |
+  | t10m, host | 12.00 / 13.03 | 6.171 / 7.009 | 1.94 / 1.86 |
+
+  Below 2: the resolutions differ in cost and one GPU finishes last; the copy to the second GPU is in the time.
+
+## 64. Scale, step 1: the L40S's kernel split, and long aggregation rows summed in shared memory (`runs/eca-leiden-scale-20261206/prof`: `nsys-l40s.sbatch` -> `nsys-l40s-55010674.log`, `ncu-l40s.sbatch` -> `ncu-l40s-55013378.log`, `ncu-k8-55013378.csv`, `ncu-k9-55013378.csv`; `mem/verbose1.py` -> `mem/verbose-t5m.log`, `mem/check5.sh` -> `mem/check5-1.log`; package `pkg/k11`)
+
+- nsys on the L40S (package s4, r 1, one call after a warm-up; rsc #837 at 3 iterations; rsc's moving runs inside
+  CUDA-graph conditional nodes that nsys does not list, so its kernel sum misses it). Kernel time per call, ms:
+
+  | | t1m eca fast | t1m rsc | t10m eca fast | t10m rsc | LiveJournal eca fast | LiveJournal rsc |
+  |---|---|---|---|---|---|---|
+  | span / kernels | 73.5 / 70.3 | 62.1 / 36.9 | 1103 / 1086 | 881 / 527 | 313 / 304 | 262 / 150 |
+  | refinement (+ set-up / tree) | 25.6 + 4.0 | 11.8 + 0.9 | 390.8 + 45.5 | 195.6 + 31.7 | 102.7 + 15.1 | 47.4 + 2.7 |
+  | moving | 20.8 | (not listed) | 262.2 | (not listed) | 77.3 | (not listed) |
+  | aggregation (ours: short + long rows) | 9.2 + 3.7 | 15.1 | 110.0 + 211.2 | 199.7 | 25.8 + 63.1 | 68.8 |
+  | connected pieces | 3.7 | 4.4 | 34.6 | 36.2 | 8.4 | 7.3 |
+
+  The deterministic mode adds its colouring: 41 ms at t10m, but 988 ms of LiveJournal's 1,731 (hubs: colour
+  chains). Our refinement takes twice rsc's; our long-row aggregation (`k_agg_big_add` 177.5 ms at t10m, 2.3 at t1m)
+  is what grows with the graph.
+- ncu on the L40S (t1m, the first four launches of each kernel; ncu holds the clocks at 1.07 GHz, so relative only):
+  move and refinement at level 0 are not memory-bound (DRAM 7-10 % of peak, L2 hit 88-96 %) and use 38-53 % of the
+  SMs' issue rate with 20-23 of 32 threads active. Raising the resident blocks to 6 (k9) doubles the achieved
+  occupancy (50 -> 100 %) but the cycles per issued instruction go from 50 to 86 and the time stays (move 32.8 ->
+  35.2 ms, refinement 17.8 -> 18.2); only aggregation gains (warp 1.80 -> 1.27, block 3.01 -> 2.24). So on the L40S
+  the A30's gain from occupancy may not hold: the timing job decides (section 62).
+- Where the long rows come from (t5m, dev A30, `ECA_LEIDEN_VERBOSE=1`): a new vertex whose members' degrees sum past
+  BLOCK_DEG gets a global hash table at 2 slots per upper-bound edge, and each of its members' edges made one global
+  atomic (two with the key's insertion). Level 1: 25 M table slots for 91 M edges; level 2: 40 M slots, nearly all of
+  its 51 M edges, which sum into only 6.8 M new edges (about 170 distinct neighbours per new row).
+- Change (`k_agg_big_fill`, replaces the per-member-warp `k_agg_big_add`; `ELG_BIG_SMEM=0` restores the old path for
+  comparison): a block takes one (row, chunk) pair's share of the row's members (the members split evenly over the
+  row's table chunks, about AGG_CHUNK / 2 edges each), sums their edges in a shared table of BLOCK_CAP slots (a key
+  finding no slot within 16 probes goes straight to the global table; edges into the row itself summed per warp),
+  then adds the table's entries to the global table: about one global atomic per distinct key and chunk. Integer
+  sums, so the same totals. Dev A30 (k9 knobs): GPU suite 17 passed, deterministic labels identical; t5m aggregation
+  1.38 -> 1.165 s (partition 4.52 -> 4.33); LiveJournal fast / det 1.871 / 3.062 -> 1.741 / 2.930, t1m 0.538 /
+  0.658 -> 0.519 / 0.639.
+- Fewer double-precision instructions per decision (package `pkg/k12`, k9 knobs + the long-row fill; dev
+  `mem/check4-4.log`): 1 / theta comes from the host (a double division per refinement decision before; host and
+  device divisions are both correctly rounded, so the same value), and the warp's best-gain reduction compares an
+  order-preserving 64-bit integer image of the gain instead of doubles (-0 mapped to +0, as a double comparison
+  treats them; no gain is NaN), and its two-value form no longer shuffles an unused int64. GPU suite 17 passed,
+  deterministic labels identical; the A30 (full-rate FP64) unchanged as expected (t1m 0.519 / 0.639 -> 0.516 /
+  0.637); the L40S decides.
+- Where doubles are slow (`ELG_SLOW_FP64`: compute capability 7.5, 8.6, 8.7, 8.9, 12.x, decided per compiled
+  architecture; 7.0, 8.0, 9.0, 10.0 keep the double code), from ncu on the L40S (`ncu-full.sbatch` ->
+  `ncu-full-55014033.ncu-rep`, kL = defaults with `-lineinfo`): the FP64 pipe is the busiest unit of move (77 %),
+  refinement set-up (85 %) and refinement (64 %). SASS counts of the level-0 move: 68 M int64->double
+  conversions, 135 M double comparisons, 52 M multiplications, 28 M additions, 27 M float->double->int64 weight
+  conversions (warp instructions; each occupies the 1/64-rate pipe for 16 cycles).
+  - k13: the input's weights to fixed point in integer operations (significand shifted by exponent + shift: the
+    product with 2^shift is exact, so the same integers). Dev A30 with the integer path forced on every
+    architecture: suite passed, deterministic labels identical, the A30 1.5 % slower (its doubles are full rate:
+    hence the per-architecture choice).
+  - k14: the fast mode's moving compares its candidates in floats (int64 to float by count-leading-zeros and shifts,
+    no 64-bit conversion instruction; the commit still checks the gain in doubles). The fast mode has no fixed result
+    (asynchronous), so the test is quality: dev A30 with `ELG_FORCE_SLOW_FP64` (`mem/check6.sh` -> `check6-1.log`,
+    `qual-55018240.jsonl`), 5 seeds x r 0.5 / 1 / 2, mean modularity k13 -> k14f: heart360 0.878706 / 0.823776 /
+    0.760409 -> 0.878849 / 0.824086 / 0.759941; t1m 0.975999 / 0.963234 / 0.938746 -> 0.976002 / 0.963238 /
+    0.938672; LiveJournal 0.808627 / 0.770618 / 0.721214 -> 0.807351 / 0.770791 / 0.721348 (every difference within
+    about one seed standard deviation: LiveJournal r 0.5 -0.0013 against sd 0.0011). Deterministic labels identical.
+  - k15: the fast mode's refinement in floats too (decisions generic over the arithmetic R; kw holds floats in the
+    same array; the deterministic mode instantiates R = double, the code as before).
+    Quality, dev A30 with `ELG_FORCE_SLOW_FP64` (`mem/check7.sh` -> `check7-1.log`, `qual20-55019072.jsonl`): 20
+    seeds, the three builds in turn twice (40 calls per build and setting), mean modularity (sd) k13 / k14f / k15f:
+    heart360 r 0.5 0.87908 (0.00222) / 0.87946 (0.00174) / 0.87911 (0.00206); r 1 0.82372 (0.00056) / 0.82340
+    (0.00079) / 0.82367 (0.00068); r 2 0.76026 (0.00098) / 0.76010 (0.00116) / 0.76054 (0.00096); t1m r 0.5 0.97601 /
+    0.97601 / 0.97601, r 1 0.96323 / 0.96324 / 0.96323, r 2 0.93867 / 0.93866 / 0.93867 (sd 0.00002-0.00023). Every
+    difference is within the seed spread; k14f's heart360 r 1 dip (-0.0003, its two rounds 0.00019 apart) is not in
+    k15f, which moves in floats too. Kept.
+
+## 65. Scale, step 1: build knobs per architecture, and the L40S against rapids-singlecell (`runs/eca-leiden-scale-20261206`: `ab-gpu.sbatch` -> `ab-gpu-55011222.jsonl`, `ab-gpu-55013319.jsonl`, `ab-gpu-55020197.jsonl`, `ab-gpu-55022676.jsonl` (L40S), `ab-gpu-55013362.jsonl` (H100); `mem/check4.sh` -> `mem/ab4-55022678.jsonl`, `mem/ab4-55023253.jsonl` (dev A30); `prof/ncu-full.sbatch` -> `prof/ncu-full-55014033.ncu-rep`, `prof/ncu-full-55023368.ncu-rep`, `prof/sass_ops.py`; `mgpu-base.sbatch` -> `mgpu-base-55010164.jsonl`; packages `pkg/k<N>`)
+
+Knobs as in section 62 (WARP_DEG/BLOCK_DEG/MIN_BLOCKS/WARP_CAP/BLOCK_CAP). r 1, seed 0, input on the GPU, best of 3,
+two rounds; fast / deterministic seconds; every build's deterministic labels equal 0.2.1's (after the fix of
+section 59; LiveJournal's two sets before it).
+
+- L40S, the knobs on the step-1 memory code (k0 = k8 = defaults 128/1024/1/256/2048):
+
+  | build | knobs | t1m | t5m | t10m | LiveJournal | Orkut |
+  |---|---|---|---|---|---|---|
+  | 0.2.1 | defaults | 0.075 / 0.123 | 0.436 / 0.587 | 1.143 / 1.415 | 0.317 / 1.622 | 1.050 / 5.799 |
+  | k8 | 128/1024/1/256/2048 | 0.072 / 0.113 | 0.421 / 0.551 | 1.111 / 1.365 | 0.306 / 1.519 | 1.009 / 5.535 |
+  | k7 | 96/768/1/128/1024 | 0.076 / 0.115 | 0.451 / 0.572 | 1.185 / 1.416 | 0.322 / 1.538 | 1.071 / 5.547 |
+  | k6 | 96/768/5/128/1024 | 0.076 / 0.114 | 0.449 / 0.571 | 1.178 / 1.417 | 0.330 / 1.582 | 1.119 / 5.597 |
+  | k9 | 96/768/6/128/1024 | 0.077 / 0.121 | 0.454 / 0.585 | 1.206 / 1.444 | 0.338 / 1.609 | 1.136 / 5.824 |
+  | k1 | 64/512/1/128/1024 | 0.089 / 0.128 | 0.530 / 0.645 | 1.341 / 1.559 | 0.369 / 1.615 | 1.175 / 5.666 |
+  | k4 | 64/512/5/128/1024 | 0.087 / 0.126 | 0.519 / 0.643 | 1.315 / 1.562 | 0.374 / 1.558 | 1.221 / 5.697 |
+
+  The opposite of the A30 (section 62): on the L40S more resident blocks lose (k9 against k7: +2-6 %; ncu in section
+  63: the occupancy doubles, the cycles per issued instruction go from 50 to 86) and the smaller tables lose (k7
+  against k8: +5-7 %).
+- The float path on the L40S (k9 knobs, `ab-gpu-55020197`): k12 (1/theta from the host, integer gain keys) ->
+  k13 (integer weight conversion) -> k14 (moving in floats) -> k15 (refinement in floats), fast seconds: t1m 0.066 ->
+  0.064 -> 0.063 -> 0.058; t5m 0.348 -> 0.348 -> 0.348 -> 0.312; t10m 0.980 -> 0.982 -> 0.972 -> 0.900; LiveJournal
+  0.270 -> 0.263 -> 0.266 -> 0.242; Orkut 0.761 -> 0.735 -> 0.750 -> 0.686. The deterministic mode keeps doubles
+  (t10m 1.221 in all four). ncu (`ncu-full-55014033` kL = defaults, against `ncu-full-55023368` kL17 = k17 with
+  `-lineinfo`; t1m, level-0 move, first launch): FP64 and conversion warp instructions 313 M -> 13.7 M, duration 21.6
+  -> 10.7 ms, IPC 0.66 -> 1.74. The move gained only once the knobs were right: k14 alone under k9's 6 blocks hid it.
+  Refinement (`ncu-full-55027420`, kL17, the first launch of each kernel): set-up FP64 and conversions 20.2 M -> 0
+  (all warp instructions 369 M -> 530 M: the integer conversions take more, at full rate), 1.26 -> 1.03 ms, IPC 0.97
+  -> 1.70; the refinement sweep 103.4 M -> 0.24 M of 1.64 G, 8.50 -> 4.01 ms, IPC 0.63 -> 1.34, cycles per issued
+  instruction 37 -> 18. The short-row aggregation (`k_agg_warp`, no doubles) unchanged, 1.54 ms, as a control.
+- Per-architecture defaults (k17, `src/gpu/leiden.cu`): WARP_DEG/BLOCK_DEG 128/1024 everywhere, MIN_BLOCKS 6 on
+  compute capability 8.0 and 1 elsewhere. Dev A30 (`mem/ab4-55022678`, `ab4-55023253`):
+
+  | build | knobs | heart360 | t1m | LiveJournal |
+  |---|---|---|---|---|
+  | k16g | 96/768/6/128/1024 | 0.159 / 0.240 | 0.512 / 0.637 | 1.739 / 2.926 |
+  | k16m6 | 128/1024/6/256/2048 | 0.165 / 0.248 | 0.530 / 0.656 | 1.741 / 3.026 |
+  | k16d | 128/1024/1/256/2048 | 0.209 / 0.279 | 0.641 / 0.738 | 2.206 / 3.398 |
+  | k17 | per architecture (= k16m6 here) | 0.165 / 0.248 | 0.529 / 0.655 | 1.738 / 3.024 |
+
+  One pair of thresholds for every architecture: the A30 loses 3 % with the longer warp rows, the L40S gains 3-5 %
+  (below). GPU suite 17 passed with k17; deterministic labels identical on heart360, t1m and LiveJournal.
+- L40S, the same job (`ab-gpu-55022676`), against rapids-singlecell #837 (f36aa03) at 3 iterations and at its default 2:
+
+  | graph | 0.2.1 (section 60) | k16g | k16d (= k17 here) | rsc it3 | rsc it2 |
+  |---|---|---|---|---|---|
+  | heart360 | 0.034 / 0.081 | 0.027 / 0.076 | 0.026 / 0.072 | 0.030 | 0.022 |
+  | t1m | 0.075 / 0.121 | 0.058 / 0.109 | 0.057 / 0.104 | 0.058 | 0.042 |
+  | t5m | 0.434 / 0.583 | 0.312 / 0.488 | 0.311 / 0.478 | 0.315 | 0.232 |
+  | t10m | 1.137 / 1.405 | 0.896 / 1.219 | 0.867 / 1.194 | 0.879 | 0.653 |
+  | LiveJournal | 0.318 / 1.591 | 0.238 / 1.519 | 0.233 / 1.453 | 0.255 | 0.186 |
+  | Orkut | 1.062 / 5.659 | 0.692 / 5.367 | 0.656 / 5.170 | 0.645 | 0.464 |
+
+  At the same iteration count the fast mode is now level with rsc #837 (0.97-1.09 x its time; it was 1.13-1.64 x).
+  Its default of 2 iterations is still 25-30 % faster than our 3 at r 1. The deterministic mode on the social graphs
+  stays 6-8 times the fast mode (the colouring, section 64).
+- rapids-singlecell #893 (multi-GPU draft, built from its branch; 4 x L40S on one node, PCIe, every pair SYS),
+  one call over 1 / 2 / 4 GPUs, seconds at 3 iterations: t5m 0.316 / 0.620 / 0.786, Orkut 0.658 / 1.397 / 1.659,
+  t10m 0.883 / 1.432 / 1.671 (2 iterations, 1 GPU: 0.232, 0.482, 0.664). The same Q on every count. On PCIe,
+  splitting one call doubles its time or worse; the multi-GPU single call (plan step 4) has to be measured on the
+  H100's NVLink first, as planned. On 4 x H100 SXM, every pair NV18 (`mgpu-base-55010251`), 1 / 2 / 4 GPUs at 3
+  iterations: t5m 0.247 / 0.347 / 0.435, Orkut 0.615 / 1.038 / 1.251, t10m 0.611 / 0.782 / 0.813 (2 iterations: t5m
+  0.188 / 0.274 / 0.333, Orkut 0.467 / 0.726 / 0.869, t10m 0.466 / 0.611 / 0.627), the same Q on every count. NVLink
+  narrows the loss (t10m 1.3 times one GPU's time on 4, against 1.9 on the L40S) but every split is still slower:
+  up to 10M cells one call gains nothing from a second GPU, only room.
+- H100 (SXM, 80 GB; full-rate doubles, so no float path). First job (`ab-gpu-55013362`): every later build was 4-7 %
+  slower than 0.2.1 in the fast mode (t10m 0.653 -> k8 0.701), the 96/768 knobs with 5 blocks (k6) 0.676. Second job
+  (`ab-gpu-55036968`), the memory steps of section 61 against the per-architecture knobs, fast / deterministic:
+
+  | build | t1m | t5m | t10m | LiveJournal | Orkut |
+  |---|---|---|---|---|---|
+  | 0.2.1 | 0.057 / 0.111 | 0.290 / 0.447 | 0.653 / 0.892 | 0.230 / 1.386 | 0.508 / 4.297 |
+  | s1 (lean sizes) | 0.055 / 0.110 | 0.282 / 0.441 | 0.639 / 0.879 | 0.217 / 1.363 | 0.505 / 4.038 |
+  | s2 (+ level 0 in place, match_any) | 0.053 / 0.113 | 0.278 / 0.441 | 0.633 / 0.876 | 0.219 / 1.284 | 0.494 / 3.821 |
+  | k17 (128/1024/1) | 0.060 / 0.115 | 0.307 / 0.451 | 0.690 / 0.895 | 0.240 / 1.298 | 0.526 / 3.817 |
+  | k17m5 (128/1024/5) | 0.055 / 0.115 | 0.277 / 0.441 | 0.624 / 0.868 | 0.224 / 1.301 | 0.492 / 3.807 |
+  | k17m6 (128/1024/6) | 0.055 / 0.116 | 0.278 / 0.443 | 0.626 / 0.872 | 0.224 / 1.303 | 0.485 / 3.816 |
+  | k16g (96/768/6) | 0.056 / 0.114 | 0.291 / 0.453 | 0.655 / 0.899 | 0.235 / 1.290 | 0.525 / 3.815 |
+  | rsc #837 it3 / it2 | 0.048 / 0.036 | 0.246 / 0.187 | 0.612 / 0.467 | 0.231 / 0.168 | 0.614 / 0.461 |
+
+  (s1's and s2's LiveJournal deterministic labels are the two sets of section 59, before the fix.) The memory steps
+  did not slow the H100; one block per SM did, once the later kernels grew (the shared-memory fill, the integer
+  weights). With 5 or 6 blocks the H100 is 4 % faster than 0.2.1 and 10 % faster than with 1; 5 and 6 are level, so
+  9.0 takes 6 as 8.0 does (`src/gpu/leiden.cu`). Against rsc #837 at 3 iterations on the H100: Orkut 21 % faster,
+  LiveJournal 3 %, t10m 2 % slower, t1m and t5m 13-15 % slower; its 2 iterations stay 25-35 % ahead on the cell
+  graphs.
+- Above 2^31 stored edges, the fixed build (k17, `big-test.sbatch` -> `big-test-55036864.log`, H100): 3.9 M vertices
+  in 1,950 rings of 2,000 with 280 neighbours each side, 2.18 G stored edges, host input: fast 4.23 s, deterministic
+  5.88 s, the CPU's deterministic mode (16 threads) 31.0 s with the GPU's labels. The earlier run on package s2
+  (`big-test-55013401.log`, 90 M vertices, 2.16 G edges) gave the GPU's deterministic mode 45,002 communities against
+  the CPU's 45,000: the race of section 59. The same graph on k17 (RING_H=12, `big-test-55045978.log`): fast 5.42 s,
+  deterministic 19.46 s, both 45,000 communities, the CPU's deterministic mode (16 threads, 67.4 s) the same labels;
+  peak device memory 64,294 MiB (the host input copied in: about 31 B per stored edge in all).
+- The 20 M and 50 M cell graphs (`ladder-gpu.sbatch` with `ECA=pkg/k19`, `G`: H100 `ladder-gpu-55046707.jsonl`, L40S
+  `ladder-gpu-55046712.jsonl`, `mem-<job>.csv`; k19 = k18 with 6 blocks on 9.0; seed 0, warm-up then best of 3, input
+  on the GPU). Seconds at r 0.5 / 1 / 2 (eca: 2 / 3 / 3 iterations), modularity at r 1, peak device memory with the
+  input:
+
+  | graph, GPU | eca fast | eca det | rsc #837 it2 | rsc #837 it3 (r 1 / 2) | Q r 1 eca / rsc | peak MiB eca / rsc |
+  |---|---|---|---|---|---|---|
+  | t20m, H100 | 1.065 / 1.393 / 1.397 | 1.452 / 1.835 / 1.844 | 1.139 / 1.135 / 1.142 | 1.505 / 1.503 | 0.96595 / 0.96599 | 24,174 / 26,216 |
+  | t50m, H100 | 3.003 / 3.967 / 3.978 | 3.837 / 4.911 / 4.925 | 3.426 / 3.452 / 3.447 | 4.556 / 4.548 | 0.96661 / 0.96664 | 61,892 / 60,040 |
+  | t20m, L40S | 1.897 / 2.468 / 2.477 | 2.406 / 3.081 / 3.096 | 1.966 / 1.966 / 1.971 | 2.611 / 2.612 | 0.96592 / 0.96599 | 24,079 / 25,847 |
+  | t50m, L40S | out of memory | out of memory | out of memory | out of memory | | 42,297 / 45,495 when they stopped |
+
+  At equal iterations the fast mode is now ahead at this size: 4-5 % on the L40S, 7-13 % on the H100 (t50m 3.97
+  against 4.55 s at 3 iterations, 3.00 against 3.43 at 2). Memory is level with rsc (0.2.1 used 1.7 times rsc's at
+  t10m, section 60). Neither fits t50m (1.26 G stored edges) on the 46 GB L40S; our message: "out of GPU memory: 6264
+  MiB asked for, 5614 MiB free of 45589; a call takes about 40 B per stored edge besides its input, here 46.9 GiB".
+  What remains of rsc's lead is its default of 2 iterations at r >= 1 (ours 3): t50m r 1 3.45 against 3.97 s.
+- The CPU on the same ladder (0.2.1, `cpu-ladder.sbatch` -> `cpu-ladder-55008071.jsonl`; AMD EPYC 7502, 32 cores,
+  one call each, r 1), fast / deterministic seconds at 1, 16 and 32 threads, and the peak resident memory:
+
+  | graph | 1 thread | 16 threads | 32 threads | RSS |
+  |---|---|---|---|---|
+  | t1m | 12.93 / 17.31 | 1.24 / 2.19 | 0.79 / 1.67 | 1.5 GB |
+  | t5m | 121.1 / 152.8 | 10.31 / 15.78 | 6.07 / 11.35 | 5.7 GB |
+  | t10m | 304.6 / 371.4 | 24.57 / 37.99 | 14.63 / 27.07 | 11.7 GB |
+  | LiveJournal | 31.55 / 52.34 | 2.80 / 7.50 | 1.68 / 5.80 | 5.7 GB |
+  | Orkut | 77.93 / 126.8 | 6.72 / 17.24 | 4.03 / 13.77 | 11.7 GB |
+
+  32 threads are 16-21 times one; the L40S (k17) is 14-20 times 32 threads in the fast mode on the cell graphs (t10m
+  0.867 against 14.63 s), 7 on LiveJournal and 6 on Orkut. The deterministic labels at 1, 16 and 32 threads are the same (Q equal on each
+  graph); LiveJournal's 2,491 communities as the GPU's.
+- Out of device memory (package `pkg/k18`, `mem/check10.sh` -> `mem/check10-1.log`, `mem/oom.py`): a failed
+  allocation now says its size and the GPU's free and total memory, and the Python side adds the estimate from the
+  Workspace sizes above (about 40 B per stored edge besides the input from 2^26 edges, 60 below). Dev A30 slice
+  (5,952 MiB), t10m from the host: "out of GPU memory: 1502 MiB more needed, 1360 MiB free of 5952; a call takes
+  about 40 B per stored edge besides its input, here 9.3 GiB: a larger GPU, or eca_leiden.leiden on the CPU" (the
+  L40S measured 8.9 GiB); the next call in the same process runs. "more needed" then became "asked for": it is the one
+  allocation that failed, not the call's total. Whole suite 33 passed, deterministic labels identical.
+
+## 66. OMP_PROC_BIND: importing eca_leiden left the process on one CPU (reported by the eca-harmony session 12-07; `pkg/k20`)
+
+- With `OMP_PROC_BIND=close` (or true / spread), libgomp, loaded with `_core`, binds the loading thread (Python's
+  main thread) to its first place, one CPU. Science image 20261206-1, 0.2.1: `os.sched_getaffinity(0)` 16 before
+  `import eca_leiden`, 1 after (16 and 16 with `OMP_PROC_BIND=false`; `import numpy` alone kept 16 there). `leiden`
+  takes `num_threads` from the caller, but `leiden_many` shares out `os.sched_getaffinity(0)`, our pinning compares
+  the mask with the thread count, and every thread the process starts later inherits the one-CPU mask.
+- Fix (`eca_leiden/__init__.py`, as eca-harmony's): the mask is read before `from . import _core` and set back
+  after. `pkg/k20` (k19 + this): 16 and 16 with `close`. Test: a subprocess with `OMP_PROC_BIND=close` sees the same
+  mask before and after the import. Not fixable here: an OpenMP library loaded before us (a numpy on an OpenMP
+  OpenBLAS) has already narrowed the mask; README says to leave `OMP_PROC_BIND` unset there. ECA-RSI does not set it.
+
+## 67. Scale: the 95.6 million cell graph, device memory by buffer, and a hang in the CPU's deterministic moves (`runs/eca-leiden-scale-20261206`: `graphs-fuzzy.sbatch` -> `graphs-fuzzy-55062266.log`; `tall_run.py`, `tall-run.sbatch` -> `tall-run-55077266.log`, `mem-55077266.csv`; `mem_trace.py`, `mem-trace.sbatch` -> `mem-trace-55087569.log` (package `pkg/k21`); `pkg/k20t/rep/*.log`, `stress_det.py`, `stress-det.sh` -> `stress-det-1.log`; fix `pkg/k22`)
+
+- The graph (`data/tall.npz`): all Tahoe-100M cells, 95,624,334 vertices, 2,415,262,794 stored edges (above 2^31);
+  kNN on an H100 (IVF-Flat, recall 0.9890 on 20,000 cells, 1,271 s), fuzzy_graph on the CPU (103 s, 58 GB).
+- H100 80 GB, 0.2.2 + scale work (`pkg/k20`), the input as a host (indptr, indices, data) tuple, r 1: both GPU modes
+  ran out of memory ("12788 MiB asked for, 4807 MiB free of 80994"; nvidia-smi peak 80,582 MiB). The CPU on the
+  job's 16 cores (the same node): deterministic 414.9 s, 47 communities, Q 0.966925; fast 229.2 s,
+  48 communities, Q 0.966962; process peak 100.6 GB. rapids-singlecell cannot take the graph at all (CuPy's sparse
+  matrices hold 32-bit indices).
+- Where the device memory goes (`ECA_LEIDEN_VERBOSE=2`, new: every buffer's growth with its source line and the
+  running total; `pkg/k21`). t50m (50.1 M vertices, 1.259 G edges), fast mode, 58.6 GB in all at its peak:
+
+  | buffers | t50m | tall |
+  |---|---|---|
+  | input (int64 ptr, int32 idx, float32 w) | 10.0 GB | 19.2 GB |
+  | per vertex (174 B: 26 arrays) | 8.4 GB | 15.9 GB |
+  | level 1, sized at its upper bound m (12 B per edge: int32 idx + int64 w) | 14.4 GB (1.062 G edges used, 84 %) | 27.6 GB (2.076 G used, 86 %) |
+  | level 2, upper bound | 12.2 GB (822 M used) | 19.2 GB, exact sizes: it did not fit at its bound |
+  | long rows' tables (2 slots of 12 B per upper-bound edge, every long row at once) | 13.4 GB at level 2 (1.17 G slots) | 5.9 GB at level 1, then out of memory |
+
+  The deterministic mode adds 48 B per vertex (61.1 GB for t50m). Level 2's tables are sized for level 3's long rows
+  by their upper bounds (2 x 1.4 K edges each on average) while those rows hold 480 edges each; the moves at level 3
+  use 2 slots per edge of their actual rows.
+- CPU suite hang (`pkg/k20`, 13:35): pytest sat for 3 hours at 6 s of CPU, four threads of one OpenMP team waiting on
+  one futex (the main thread and three workers: a team barrier). Rerun: 17 passed in 4 s, then 40 runs in a row all
+  passed. Cause, by reading `move_colours`: each sweep every thread sums naff (the vertices to revisit) and takes the
+  one-thread branch below SMALL_SWEEP; the comment said naff is not written between the last barrier and the sum, but
+  in the one-thread branch the thread that enters the single starts writing naff at once, while a slower thread may
+  still be summing: it can see another total, take the other branch, and the team's barriers no longer match. Fix
+  (`src/leiden.cpp`): a barrier after the sum. Only the CPU's deterministic mode on 2+ threads (ECA-RSI runs the fast
+  mode); since 0.1.0. Not reproduced on purpose: `stress_det.py` (6 processes x 4 threads on a 4-CPU dev slice,
+  150 s each) made only about 90 calls per build, all with the labels of one thread, k20 and k22 alike.
+
+## 68. Scale: device memory, step 2: long-row tables in batches and capped, no kept level-0 arrays, the input off the GPU above level 0 (`runs/eca-leiden-scale-20261206`: `mem/check12.sh` -> `mem/check12-55090021.log`, `mem/trace-k24-55090021.log` (package `pkg/k24`), `mem/check12-55100515.log`, `mem/trace-k27-55100515.log` (`pkg/k27`); `ab-gpu.sbatch` -> `ab-gpu-55094152.jsonl` (L40S, k20 against k26); `cpu-tall-det.sbatch` -> `cpu-tall-det-55093777.log`, `data/tall-cpu-det.npy`)
+
+Section 67's sizes are thousands of MiB as the trace prints them (its 58.6 GB = 58,787 MiB = 57.4 GiB); here
+everything is in MiB or GiB (2^30 B). An 80 GB H100 has 80,994 MiB = 79.1 GiB.
+
+- What changed, in the order of the packages (each holds the ones before):
+  - k23, long rows' tables in batches: the rows whose tables start within `tbatch` slots of the batch's first table
+    are paired, cleared and filled together; `tbatch` = the larger of `ELG_AGG_SLOTS` (default 2^27 slots, 1.5 GiB)
+    and the largest table; the buffer holds `tbatch` plus the largest table, not every long row's table at once. The
+    exact-size pass counts per batch and fills again per batch. The move tables of the next level are sized from
+    the rows the aggregation wrote (2 slots per edge), not from the rows' upper bounds (t50m level 2: 13.4 GB for
+    1.17 G slots before).
+  - k24, no kept level-0 arrays: the vertex weights of level 0 (`kf0`, 8 B per vertex) are summed again from the
+    input at each iteration's start, and level 0's degree bins (`l0`) are built again each level 0 (both cost a
+    kernel). 174 -> 154 B per vertex. And the input off the GPU: with a host input, after each iteration's level 0
+    the input's indices and weights are freed and copied in again before the next iteration and before the
+    connected pieces. Not up front: a call that runs out of memory is run again from the start with the input
+    released (verbose: "again with the input off the GPU above level 0"); the Workspace remembers the edge count
+    that needed it and releases from the start for that size or more. `ELG_RELEASE_INPUT=1` forces it, `=0` stops
+    it. A device input (CuPy) is never released.
+  - k25: the copy back frees both levels' aggregate buffers first (k24's reload failed for that, below).
+  - k26: a long row's table holds at most 2 x the new vertex count slots (a row's distinct keys are new vertices),
+    not 2 x its upper-bound edge count.
+  - k27, exact sizes when the next level would not fit: a level's aggregate is written at its upper bound unless that
+    bound, plus what the next level must add to the other buffer for its own bound, plus 256 MiB, is more than the
+    free memory and the two buffers' capacity together; then both passes count first. Before, only this level's
+    bound was checked, so level 1 took 27,638 MiB at its bound and left level 2 short.
+- t50m on the H100 (k21 against k24, peak of all buffers): fast 58,787 -> 46,712 MiB, deterministic
+  61,111 -> 49,060 MiB; 6.79 -> 6.59 s and 7.09 -> 7.11 s a call (k24: 48 communities in both modes).
+- tall on the H100, k24 (`mem/trace-k24-55090021.log`), fast mode: input 19,156 MiB; per-vertex arrays, level 0's
+  move tables and scratch to 33,453 MiB; level 0's aggregate at its bound (9,213 + 18,426 MiB; 2,075,644,042 of
+  2,415,262,794 edges used); level 1's aggregate, already at its exact size (about 1.68 G edges: 6,393 + 12,786 MiB),
+  asked for 12,786 MiB with 11,051 MiB free. Run again with the input released after level 0: level 1's aggregate fit
+  at its bound (7,918 + 15,836 MiB); level 2's tables took 2,464 + 4,928 MiB, 646 M slots (a batch of 323 M plus the
+  largest table, 323 M slots for one row of 161 M upper-bound edges) while level 2 makes 1,493,807 new vertices
+  (k26's cap: 3.0 M slots a table); iteration 0's 11 levels ran (4.1 s by the levels' own timers); copying the input
+  back then asked for 9,213 MiB with 6,259 MiB free: both aggregate buffers (27,639 + 23,754 MiB) were still held
+  (k25).
+- L40S, k20 against k26 (same job; fast s, deterministic s, Workspace MiB fast/deterministic; deterministic labels
+  equal on all 7 graphs): heart360 0.026 0.072 484/508 -> 0.026 0.072 474/498; t1m 0.058 0.105 1,450/1,520 ->
+  0.058 0.105 1,426/1,496; snap-lj 0.238 1.472 2,376/2,568 -> 0.237 1.455 2,298/2,490; t5m 0.317 0.481
+  4,306/4,548 -> 0.314 0.482 4,186/4,432; snap-orkut 0.646 5.195 8,236/8,382 -> 0.649 5.201 6,552/6,694; t10m 0.865
+  1.198 8,944/9,428 -> 0.872 1.198 8,258/8,742. The times are the same to noise; Orkut's long rows saved the most.
+- Checks of k24 on the H100: GPU suite 34 passed; deterministic labels equal to lean-0's on heart360, t1m and
+  snap-lj with the lean path forced and 4,096-slot batches (many batches), also with exact sizes, with the input
+  released from the start, and by default.
+- k27 on an L40S (46,068 MiB; `mem/check13.sh` -> `mem/check13-55137505.log`, `mem/trace13-k27-55137505.log`,
+  `mem-55137505.csv`): GPU suite 34 passed; deterministic labels equal to lean-0's in all four variants (as k24's
+  above). t20m (fast / deterministic): 3.32 / 3.86 s, peak of all buffers 19,070 / 20,000 MiB. t50m now fits an
+  L40S without releasing the input: 11.71 / 13.84 s, 47 / 48 communities, peak 44,470 / 44,100 MiB (nvidia-smi
+  44,927 MiB); level 0's and level 1's aggregates were written at their exact sizes (fast: 4,051 + 8,103 MiB for
+  1,062,183,329 edges where the bound is 14,409 MiB); later levels fit in those two buffers. Before k23 t50m needed 58,787 MiB.
+- k27 on the H100 (`mem/check12-55100515.log`, `mem/trace-k27-55100515.log`, `mem-55100515.csv`; 5 min 25 s):
+  GPU suite 34 passed; deterministic labels equal to lean-0's in all four variants. t50m 6.63 / 6.82 s (fast /
+  deterministic), peak 46,705 / 49,060 MiB (memory to spare: at the bounds). **tall runs on one H100**: on a new
+  Workspace both modes first ran out with the input kept (fast: level 0 and 1 at exact sizes, 78,877 MiB, then level
+  3's move tables asked for 2,456 MiB with 2,261 free; deterministic, 48 B more a vertex: level 1's exact aggregate
+  asked for 12,824 MiB with 10,491 free) and went again with the input released: fast 23.86 s, deterministic 24.94 s,
+  47 communities. `tall_run.py` on one Workspace (the calls after the first release from the start): fast 24.44 s
+  and 19.94 s (48 and 49 communities, Q 0.966943 and 0.966939), deterministic 19.26 s and 20.92 s (47 communities,
+  Q 0.9669253722370597); **the GPU's deterministic labels equal the CPU's** (`data/tall-cpu-det.npy`), 20 to 25 x
+  faster than the CPU's 415 to 483 s. nvidia-smi peak 79,454 MiB. The first attempt costs 4 to 5 s; copying the
+  input back (2 x 9,213 MiB before iterations 1 and 2 and the connected pieces) is in every released call.
+- After this (k28): the edge count that needed the release is kept per GPU in the process, not per Workspace (a call
+  without a Workspace makes a new one and paid the first attempt every time); the out-of-memory message says about
+  30 B per stored edge besides the input for lean sizes (t50m at its bounds 36,717 MiB besides the input = 30.6 B,
+  on the L40S under pressure 28.7 B), not 40.
+- k28 and k29 on a dev A30 MIG slice (1g.6gb: 5,952 MiB; `mem/check14.sh` -> `mem/check14-k28.log`,
+  `mem/check14-k29.log`; `mem/retry_once.py`, `mem/retry-once.sh` -> `mem/retry-once-k28.log`, `mem/retry-v2-k28.log`;
+  science image 20261208-2 from k29 on, 20261204-3 is gone): GPU suite 34 passed and deterministic labels equal to
+  lean-0's in all four variants, both builds. Retry once: t5m (5.0 M vertices, 124 M edges), deterministic, 3 calls
+  in one process without a Workspace, after CuPy took part of the slice. k28: 1,500 MiB taken: 7.85 s (out of
+  memory at level 2, again released), then 5.34 and 5.33 s (released from the start), 47 communities each; 2,000 and
+  2,500 MiB: every call failed, also released (2,000: level 1 written at its bound, 361 + 723 MiB where 218 + 436
+  were used, then level 2's aggregation tables, 286 + 573 MiB in one batch, did not fit; the rule for exact sizes
+  does not count the next level's tables). k29: with the input released, every level is written at its exact size and
+  the aggregation tables come in batches of a 16th of `ELG_AGG_SLOTS`: 1,500 / 2,000 / 2,500 MiB taken all run, the
+  first call 8.0-8.3 s, the next two 5.6-5.7 s; 3,000 MiB still fails at level 0's aggregate (723 MiB asked, 466
+  free), where the input must be on the GPU.
+- The CPU's labels of tall for the CPU = GPU check (k22's core, 32 threads, AMD EPYC 7502): deterministic 482.8 s,
+  47 communities, Q 0.9669253722370597 (the same Q as section 67's two runs on 16 threads), process peak 107 GiB.
+
+## 69. Scale: a call larger than the GPU, its input and aggregate graphs read in host memory (`runs/eca-leiden-scale-20261206`: `spill/p2p_bw.cu`, `spill/p2p.sbatch` -> `spill/p2p-55185056.log`; `mem/check14.sh` -> `mem/check14-k30.log`, `mem/check14-k31.log`; packages `pkg/k30`, `pkg/k31`)
+
+The multi-GPU single call of the plan splits level 0 over the GPUs and exchanges each sweep's moves; its first value
+is room (section 65: rsc #893's split is slower than one GPU). Before building it: what room costs when the call stays
+on one GPU and its largest buffers, which are read as rows, live elsewhere.
+
+- Read bandwidth from a kernel on GPU 0 (uint4 grid-stride loads over 4 GiB, 2 x L40S of one node, PCIe 4.0 x16,
+  the pair SYS: across the two sockets; peer access available): its own memory 739.1 GB/s, the other GPU's 20.6 GB/s,
+  pinned mapped host memory 24.9 GB/s (cudaHostAlloc, and malloc + cudaHostRegister alike; registering 4 GiB took
+  146 ms); copies host -> GPU 24.9 GB/s from registered memory, 10.3 GB/s from pageable memory. On the L40S the host
+  is the better place, and the copies back of a released input ran at the pageable rate. (H100 NVLink: not measured
+  yet, the H100s are booked.)
+- k30: a host input is registered (pinned) for the call when it is released (copies at the bus's speed). A third
+  tier: when the call with the input released still runs out, the input stays on the host and level 0 reads it there
+  (mapped); the GPU's copy and the aggregate buffers are freed first. The tier reached is kept per GPU per process like
+  the release (section 68). `ELG_RELEASE_INPUT=2` starts there. If the input cannot be registered (a read-only memory
+  map), the call stays at the release tier.
+- k31: in that tier the aggregate graphs' idx and w go to pinned mapped host memory when `cudaMalloc` fails
+  (`ELG_SPILL=1`: always, for tests); host buffers are freed at the call's end so the next call does not inherit them.
+  Every per-vertex array (read at random) stays on the GPU.
+- Dev A30 MIG slice (5,952 MiB): GPU suite 34 passed and deterministic labels equal to lean-0's on heart360, t1m and
+  snap-lj in six variants (k31: batches, exact, released, mapped input, mapped input with every aggregate on the host,
+  default). t5m deterministic, 3 calls in one process without a Workspace, after CuPy took part of the slice:
+
+  | taken (free) | k29 | k30 | k31 first / next two calls |
+  |---|---|---|---|
+  | 2,500 MiB (3,358) | 8.0 / 5.6 s | 7.62 / 5.46 s | - |
+  | 3,000 MiB (2,858) | level 0 out of memory | level 1 out of memory | 9.75 / 7.2 s |
+  | 3,500 MiB (2,358) | - | out of memory | 10.59 / 8.1 s |
+  | 4,000 MiB (1,858) | - | out of memory | 8.82 / 8.7 s |
+
+  47 communities in every run. With 1.86 GB free, t5m (4.2 GB on the GPU otherwise) runs 1.6 x slower than with
+  room (5.4 s).
+
+- Tall (95.6 M vertices, 2.415 G stored edges) on one L40S (46,068 MiB), k31 (`tall-l40s.sbatch` ->
+  `tall-l40s-55193825.log`): level 0 went out twice (15,826 MiB asked for, 3.4 GB free), then ran with the input read
+  on the host (23.2 s); level 1 put its output (1.67 G edges, 6,387 + 12,775 MiB) on the host (10.1 s); level 2 went
+  out at its tables (4,907 MiB asked for, 3,472 free), and the deterministic call after it at once (178 MiB free).
+  The cause: the aggregate buffer level 2 writes to still held level 1's input (2.07 G edges, 23.7 GB, spent since
+  level 1), and the exact output is sized only after the tables.
+- k32: released, that buffer gives its memory back before the tables are made; the output is then allocated at its
+  exact size (on the host if the GPU has no room). Dev: GPU suite 37 passed (with the three tiers forced in
+  `test_memory_tiers_same_labels`, each in its own process), deterministic labels as before in the six variants; t5m
+  with 3,000 MiB taken 9.21 / 6.67 / 6.66 s, with 4,000 MiB taken 9.44 / 9.27 / 9.24 s (k31 8.8 / 8.7: the buffers
+  allocated again at every level).
+- Tall on one L40S with k32 (`tall-l40s-55209467.log`, `mem-55209467.csv`; job 10 min 57 s, host peak 47.2 GiB,
+  GPU peak 44,643 MiB):
+
+  | call | s | communities | Q |
+  |---|---|---|---|
+  | fast 1 (the two failed tries included) | 136.7 | 48 | 0.9668406 |
+  | fast 2 | 130.95 | 48 | 0.9669354 |
+  | det 1 / 2 | 133.98 / 133.36 | 47 | 0.9669253722370597 |
+
+  The deterministic labels equal the CPU's (`data/tall-cpu-det.npy`: 414.9 s on 16 cores, 482.8 s on 32). The H100
+  80 GB ran the same calls in 19-24 s with everything on the GPU (section 68): here each iteration's level 0 takes
+  23.5 s (aggregation 17 s, its output written to host memory), level 1 8-13 s, level 2 5 s, and a fast call makes
+  three iterations. Where those seconds go (reads of the input over the bus, writes of the aggregates, the buffers
+  allocated again) is not measured yet; the per-vertex arrays sized at 95.6 M stay on the GPU at every level.
+
+## 70. A C interface without Python: libeca_leiden.so (asked by the eca-olap session 12-08 for its Rust service; `runs/eca-leiden-scale-20261206/capi`: `build.sh`, `test.sh`, `xbuild.py`, `xbuild.sh`)
+
+- `eca_leiden/eca_leiden.h` and `src/capi.cpp`: `eca_leiden_abi` (1), `eca_leiden_version`, `eca_leiden_init`,
+  `eca_leiden_run` (float32 CSR, resolution, n_iterations <= 0 for default_iterations, seed, threads, deterministic;
+  the package's other defaults) and `eca_leiden_quality` (labels numbered by rank as `eca_leiden.quality` does). The
+  input check of `_graph` runs inside every call (plus ptr[0] = 0 and ptr non-decreasing, which the package gets from
+  scipy); rows not strictly increasing are an error here (the package sorts and sums them). Exceptions become return
+  code 2 with the message.
+- setup.py builds it next to `_core` from the same six objects of leiden.cpp and dispatch.cpp, libstdc++ and libgcc
+  linked in, only `eca_leiden_*` exported (`src/capi.map`: without it, nine std::vector instantiations were exported
+  as weak symbols); auditwheel bundles libgomp and sets RPATH `$ORIGIN/../eca_leiden.libs`. NEEDED: libm, libgomp,
+  libpthread, libc, ld-linux.
+- Dev (EPYC 8224P), a cp312 manylinux_2_28 wheel of the worktree (`0.2.1+ga2d31ad.dirty`): `tests/test_capi.py` (via
+  ctypes: deterministic labels at 1 and 4 threads and fast-mode labels at 1 thread equal to the package's for
+  resolutions 0.5, 1, 5 and two seeds; quality equal bit for bit with labels renamed; each check's message) and the
+  CPU suite, 22 passed. Each of the six builds forced (`ECA_LEIDEN_ARCH`, a process each) gives through the C
+  library, at 1 and 4 threads, the package's znver4 deterministic labels on a 20,000-vertex kNN graph at r 0.5 and 2:
+  24 of 24 equal.

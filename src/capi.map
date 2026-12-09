@@ -1,0 +1,2 @@
+/* libeca_leiden.so exports the C interface only (eca_leiden.h); the C++ templates it instantiates stay inside */
+{ global: eca_leiden_*; local: *; };

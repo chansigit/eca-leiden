@@ -687,6 +687,10 @@ int move_nodes(const G<W> g, const i64* kf, double gf, double tol, int L, bool s
         for (int sw = 0; sw < L; ++sw) {
             i64 total = 0;  // naff is not written between the last barrier and here: every thread sees the same
             for (i32 c = 0; c < ncol; ++c) total += naff[c];
+            // ... once all have read it: the single-thread sweep below starts writing naff at once, and a thread still
+            // summing could see another total and take the other branch (mismatched barriers: the team hung in the
+            // CPU suite once, docs/experiments.md 67)
+#pragma omp barrier
             if (total < SMALL_SWEEP) {
 #pragma omp single
                 for (i32 c = 0; c < ncol; ++c) {

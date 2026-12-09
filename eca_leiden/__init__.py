@@ -12,9 +12,15 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import scipy.sparse as sp
 
-from . import _core
+# Loading libgomp with OMP_PROC_BIND set binds the loading thread to one CPU, so the process would see one CPU from
+# here on (os.sched_getaffinity: leiden_many's sharing out, and every thread anything starts later): keep its mask
+_mask = os.sched_getaffinity(0) if hasattr(os, "sched_setaffinity") else None
+from . import _core  # noqa: E402
 
-__version__ = "0.2.2"
+if _mask is not None and os.sched_getaffinity(0) != _mask:
+    os.sched_setaffinity(0, _mask)
+
+__version__ = "0.3.0"
 __all__ = ["leiden", "leiden_many", "quality", "default_iterations", "build", "Workspace"]
 
 build = _core.build  # the C++ core's build in use (one per CPU family; ECA_LEIDEN_ARCH=<name> forces one)

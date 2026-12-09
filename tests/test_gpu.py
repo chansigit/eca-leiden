@@ -73,8 +73,63 @@ def test_cupy_input(dtype):
     assert np.array_equal(gpu.leiden(cpx.csr_matrix(a), 1.0, deterministic=True), ref)
 
 
+def test_tuple_input():
+    """CSR arrays as a tuple, on the host or the GPU: the matrix's labels; unsorted rows refused."""
+    a = knn_graph()
+    ref = gpu.leiden(a, 1.0, deterministic=True)
+    t = (a.indptr, a.indices, a.data)
+    assert np.array_equal(gpu.leiden(t, 1.0, deterministic=True), ref)
+    assert np.array_equal(gpu.leiden_many(t, [1.0], deterministic=True)[1.0], ref)
+    bad = a.indices.copy()
+    bad[a.indptr[0]:a.indptr[1]] = bad[a.indptr[0]:a.indptr[1]][::-1]
+    with pytest.raises(ValueError, match="sorted"):
+        gpu.leiden((a.indptr, bad, a.data), 1.0)
+    with pytest.raises(ValueError, match="indptr"):
+        gpu.leiden((a.indptr[:-1], a.indices, a.data), 1.0)
+    cp = pytest.importorskip("cupy")
+    assert np.array_equal(gpu.leiden(tuple(cp.asarray(x) for x in t), 1.0, deterministic=True), ref)
+
+
+def test_leiden_many():
+    """leiden_many gives leiden()'s deterministic labels on the current GPU, on GPU 0 and on all GPUs at once."""
+    a = knn_graph()
+    rs = [0.5, 2.0, 1.0]
+    ref = {r: gpu.leiden(a, r, seed=2, deterministic=True) for r in rs}
+    for devices in (None, [0], "all"):
+        got = gpu.leiden_many(a, rs, devices=devices, seed=2, deterministic=True)
+        assert list(got) == rs and all(np.array_equal(got[r], ref[r]) for r in rs), devices
+    with pytest.raises(ValueError):
+        gpu.leiden_many(a, rs, devices=[0, 0])
+
+
+def test_leiden_many_cupy():
+    """CuPy input: copied to the other GPUs, same labels."""
+    cpx = pytest.importorskip("cupyx.scipy.sparse")
+    a = knn_graph()
+    got = gpu.leiden_many(cpx.csr_matrix(a), [0.5, 2.0], devices="all", deterministic=True)
+    assert all(np.array_equal(got[r], gpu.leiden(a, r, deterministic=True)) for r in got)
+
+
 @pytest.mark.parametrize("det", [True, False])
 def test_communities_connected(det):
     a = knn_graph(3000, 5)
     for r in (0.5, 2.0, 10.0, 50.0):
         assert connected(a, gpu.leiden(a, r, deterministic=det)), r
+
+
+@pytest.mark.parametrize("env", [{"ELG_RELEASE_INPUT": "1"}, {"ELG_RELEASE_INPUT": "2"}, {"ELG_RELEASE_INPUT": "2", "ELG_SPILL": "1"}])
+def test_memory_tiers_same_labels(env):
+    """Input released above level 0, input read on the host, aggregates on the host: the CPU's labels.
+    The tier is read once per process, so each runs in its own."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, numpy as np, eca_leiden as el; from eca_leiden import gpu; sys.path.insert(0, sys.argv[1]);"
+        "from test_eca_leiden import knn_graph; a = knn_graph()\n"
+        "for r in (0.5, 2.0): assert np.array_equal(gpu.leiden(a, r, deterministic=True),"
+        " el.leiden(a, r, num_threads=2, deterministic=True)), r"
+    )
+    here = os.path.dirname(os.path.abspath(__file__))
+    subprocess.run([sys.executable, "-c", code, here], env={**os.environ, **env}, check=True)
