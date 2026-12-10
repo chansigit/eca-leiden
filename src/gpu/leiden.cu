@@ -2052,20 +2052,65 @@ inline unsigned blocks(i64 n, int t) { return (unsigned)std::max<i64>(1, (n + t 
 
 // ---- device memory: grow-only buffers ------------------------------------------------------------------------------
 std::atomic<size_t> buf_total{0};  // bytes held by every Buf of the process (ECA_LEIDEN_VERBOSE=2 prints each growth)
-// spill: a buffer read as rows (an aggregate graph's idx and w) may live in pinned mapped host memory when the GPU has
-// no room (the call's last resort, with its input read on the host; ELG_SPILL=1: always, a test)
+// spill: a buffer read as rows (an aggregate graph's idx and w) may live in another GPU's memory (one of spill_peers,
+// through peer access) or in pinned mapped host memory when the GPU has no room (the call's last resort, with its
+// input read on the host; ELG_SPILL=1: always, a test)
+thread_local std::vector<int> spill_peers;  // the call's GPUs for spilled buffers, tried before the host
+
+// p on GPU d (another than the current one): the current GPU's work on it finished first
+void free_on(int d, void* p) {
+    int h = 0;
+    CK(cudaGetDevice(&h));
+    CK(cudaDeviceSynchronize());
+    CK(cudaSetDevice(d));
+    const cudaError_t e = cudaFree(p);
+    CK(cudaSetDevice(h));
+    CK(e);
+}
+
 struct Buf {
     void* p = nullptr;
     void* host = nullptr;  // p's host side when it is on the host
+    int dev = -1;          // p's GPU when it is another GPU's
     size_t cap = 0;
     bool spill = false;
+    bool away() const { return host || dev >= 0; }
+    // b bytes on one of spill_peers: false when none can take them
+    bool on_peer(size_t b, int line) {
+        int h = 0;
+        CK(cudaGetDevice(&h));
+        for (int d : spill_peers) {
+            int can = 0;
+            if (d == h || cudaDeviceCanAccessPeer(&can, h, d) != cudaSuccess || !can) continue;
+            const cudaError_t pe = cudaDeviceEnablePeerAccess(d, 0);
+            cudaGetLastError();
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) continue;
+            CK(cudaSetDevice(d));
+            const cudaError_t a = cudaMalloc(&p, b);
+            CK(cudaSetDevice(h));
+            if (a != cudaSuccess) {
+                cudaGetLastError();
+                p = nullptr;
+                continue;
+            }
+            if (verbosity() > 0)
+                std::fprintf(stderr, "eca-leiden-gpu: buffer at line %d: %zu MiB on GPU %d\n", line, b >> 20, d);
+            dev = d;
+            cap = b;
+            return true;
+        }
+        return false;
+    }
     void drop() {
         if (host)
             CK(cudaFreeHost(host));
+        else if (dev >= 0)
+            free_on(dev, p);
         else if (p)
             CK(cudaFree(p));
-        if (!host) buf_total -= cap;
+        if (!away()) buf_total -= cap;
         p = host = nullptr;
+        dev = -1;
         cap = 0;
     }
     template <class T>
@@ -2084,6 +2129,7 @@ struct Buf {
             if (e == cudaErrorMemoryAllocation && spill) {
                 cudaGetLastError();
                 p = nullptr;
+                if (on_peer(b, line)) return (T*)p;
                 if (cudaHostAlloc(&host, b, cudaHostAllocMapped) == cudaSuccess) {
                     CK(cudaHostGetDevicePointer(&p, host, 0));
                     if (verbosity() > 0)
@@ -2111,9 +2157,14 @@ struct Buf {
     ~Buf() {
         if (host)
             cudaFreeHost(host);
-        else if (p)
+        else if (dev >= 0) {
+            try {
+                free_on(dev, p);
+            } catch (...) {
+            }
+        } else if (p)
             cudaFree(p);
-        if (!host) buf_total -= cap;
+        if (!away()) buf_total -= cap;
     }
 };
 
@@ -2134,6 +2185,7 @@ struct ElgWork {
         seen, ren, keys2, bl, cnt, gkey, gval, tmp, wl[2], lcnt, dstat, chk, piece;
     Buf dcls[2], dorder[2], dcs[2], dncol, drank, dkey1, dkey2, dval, cflag, dfrm, dk2;  // deterministic mode (0: level 0's)
     Lv lv[2];
+    std::vector<int> peers;  // other GPUs for the input and the aggregates in mode 2 (elg_work_peers)
     ~ElgWork() {
         if (hstat) cudaFreeHost(hstat);
         if (s) cudaStreamDestroy(s);
@@ -2148,8 +2200,11 @@ namespace {
 // carry compute capability 7.0 and newer, and a TITAN Xp or P100 (6.x) would fail at the first kernel.
 void kernel_image() {
     cudaFuncAttributes fa;
-    if (cudaFuncGetAttributes(&fa, k_move_level<i64>) == cudaSuccess) return;
+    const cudaError_t fe = cudaFuncGetAttributes(&fa, k_move_level<i64>);
+    if (fe == cudaSuccess) return;
     cudaGetLastError();
+    if (fe != cudaErrorNoKernelImageForDevice && fe != cudaErrorInvalidDeviceFunction)  // e.g. a GPU in
+        throw CudaError(cudaGetErrorString(fe));  // exclusive-process mode held by another process: not "no code"
     int dev = 0, ma = 0, mi = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
@@ -2835,6 +2890,16 @@ __attribute__((visibility("default"))) int elg_usable() {
     return 0;
 }
 
+// the calling thread's current GPU, or -1 with elg_error()
+__attribute__((visibility("default"))) int elg_get_device() {
+    int d = 0;
+    const cudaError_t e = cudaGetDevice(&d);
+    if (e == cudaSuccess) return d;
+    last_error = cudaGetErrorString(e);
+    cudaGetLastError();
+    return -1;
+}
+
 // GPU `device` becomes the calling thread's current GPU (cudaSetDevice): 0, or -1 with elg_error()
 __attribute__((visibility("default"))) int elg_set_device(int device) {
     const cudaError_t e = cudaSetDevice(device);
@@ -2852,6 +2917,12 @@ __attribute__((visibility("default"))) void* elg_work_new() {
     }
 }
 __attribute__((visibility("default"))) void elg_work_free(void* w) { delete static_cast<ElgWork*>(w); }
+
+// the Workspace's calls may put a host input's idx and w and the aggregate graphs on these k GPUs (in this order, peer
+// access) when their own GPU runs out of memory, before host memory: docs/experiments.md 72
+__attribute__((visibility("default"))) void elg_work_peers(void* w, const int* d, int k) {
+    static_cast<ElgWork*>(w)->peers.assign(d, d + std::max(k, 0));
+}
 
 // A host array pinned and mapped for the call (cudaHostRegister): copies from it run at the bus's speed (L40S 24.9 GB/s
 // against 10.3 from pageable memory) and kernels can read it where it is (24.9 GB/s); undone after the stream's work
@@ -2925,6 +2996,22 @@ __attribute__((visibility("default"))) int elg_leiden(int n, const std::int64_t*
                    : mf0 > 0 && m >= mf0     ? 2
                    : rf0 > 0 && m >= rf0     ? 1
                                              : 0;
+        spill_peers = wk.peers;
+        // mode 2 with a peer: the input on another GPU rather than read on the host (H100 NVLink 125 against 39 GB/s)
+        auto input_on_peer = [&](cudaStream_t st) {
+            wk.in_idx.release();
+            wk.in_w.release();
+            if (wk.in_idx.on_peer(m * sizeof(i32), __LINE__) && wk.in_w.on_peer(m * ws, __LINE__)) {
+                CK(cudaMemcpyAsync(wk.in_idx.p, idx, m * sizeof(i32), cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(wk.in_w.p, w, m * ws, cudaMemcpyHostToDevice, st));
+                didx = (const i32*)wk.in_idx.p;
+                dw = wk.in_w.p;
+                return true;
+            }
+            wk.in_idx.release();
+            wk.in_w.release();
+            return false;
+        };
         HostPin pi, pw;
         if (!on_device && mode == 2 && !(pi.pin(s, idx, m * sizeof(i32)) && pw.pin(s, w, m * ws))) mode = 1;
         if (!on_device && mode == 1) {
@@ -2936,8 +3023,10 @@ __attribute__((visibility("default"))) int elg_leiden(int n, const std::int64_t*
             CK(cudaMemcpyAsync(a, ptr, ((size_t)n + 1) * sizeof(i64), cudaMemcpyHostToDevice, s));
             dptr = a;
             if (mode == 2) {
-                didx = (const i32*)pi.dev();
-                dw = pw.dev();
+                if (!input_on_peer(s)) {
+                    didx = (const i32*)pi.dev();
+                    dw = pw.dev();
+                }
             } else {
                 i32* b = wk.in_idx.get<i32>(m);
                 char* c = wk.in_w.get<char>(m * ws);
@@ -2980,22 +3069,26 @@ __attribute__((visibility("default"))) int elg_leiden(int n, const std::int64_t*
                         L.idx.release();
                         L.w.release();
                     }
-                    didx = (const i32*)pi.dev();
-                    dw = pw.dev();
+                    if (!input_on_peer(s)) {
+                        didx = (const i32*)pi.dev();
+                        dw = pw.dev();
+                    }
                     for (auto& L : wk.lv) L.idx.spill = L.w.spill = true;
                 }
                 if (verbosity() > 0)
                     std::fprintf(stderr, "eca-leiden-gpu: %s; again with the input %s\n", e.what(),
-                                 mode == 0 ? "off the GPU above level 0" : "read on the host");
+                                 mode == 0                 ? "off the GPU above level 0"
+                                 : wk.peers.empty() ? "read on the host"
+                                                    : "on another GPU (or the host)");
                 ++mode;
                 std::atomic<i64>& f = mode == 1 ? rf : mf;
                 const i64 f0 = f.load();
                 if (f0 == 0 || m < f0) f.store(m);  // (also when this attempt fails: it would again)
             }
         }
-        for (auto& L : wk.lv)  // host memory is not kept for the next call
+        for (auto& L : wk.lv)  // host memory and other GPUs' are not kept for the next call
             for (Buf* b : {&L.idx, &L.w})
-                if (b->host) b->release();
+                if (b->away()) b->release();
         if (!on_device && mode < 2) {  // where the input is now (released: copied back to new places)
             didx = (const i32*)wk.in_idx.p;
             dw = wk.in_w.p;
@@ -3007,6 +3100,10 @@ __attribute__((visibility("default"))) int elg_leiden(int n, const std::int64_t*
                               : run.pieces(n, dptr, didx, (const float*)dw, wk.q.get<i32>(n), pc);
         const double tc = now();
         run.canonical(n, k, pc, out);
+        if (wk.in_idx.away()) {  // another GPU's memory is not kept for the next call
+            wk.in_idx.release();
+            wk.in_w.release();
+        }
         st.seconds = now() - t0;
         if (verbosity() > 0)
             std::fprintf(stderr, "eca-leiden-gpu: partition %.4f, pieces %.4f, canonical %.4f\n", tp - t0, tc - tp,

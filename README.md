@@ -93,6 +93,12 @@ cells (2.4 billion stored edges, 29 GB of input) take 19-24 s per call on one H1
 131-137 s on one L40S (48 GB, input and two aggregate graphs in host memory); the deterministic labels are the CPU's
 (415 s on 16 Sapphire Rapids cores).
 
+With GPUs joined by NVLink, `gpu.leiden(..., devices=[0, 1])` computes on the first and puts what does not fit there
+(a host input, the aggregate graphs) in the others' memory before host memory: on two H100 SXM the 95.6 million cells
+take 22.7 s with all of it on the second GPU, against 160 s with it in host memory and 17.1 s when one GPU holds the
+call; the labels do not change. On an L40S node, whose GPUs reach each other through the host, the other GPU's
+memory reads no faster than host memory (20.6 against 24.9 GB/s).
+
 Several resolutions of one graph over several GPUs, each GPU with its own copy, taking the next resolution until
 none is left (deterministic: each resolution's labels are `gpu.leiden`'s):
 

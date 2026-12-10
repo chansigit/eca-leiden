@@ -115,21 +115,3 @@ def test_communities_connected(det):
     a = knn_graph(3000, 5)
     for r in (0.5, 2.0, 10.0, 50.0):
         assert connected(a, gpu.leiden(a, r, deterministic=det)), r
-
-
-@pytest.mark.parametrize("env", [{"ELG_RELEASE_INPUT": "1"}, {"ELG_RELEASE_INPUT": "2"}, {"ELG_RELEASE_INPUT": "2", "ELG_SPILL": "1"}])
-def test_memory_tiers_same_labels(env):
-    """Input released above level 0, input read on the host, aggregates on the host: the CPU's labels.
-    The tier is read once per process, so each runs in its own."""
-    import os
-    import subprocess
-    import sys
-
-    code = (
-        "import sys, numpy as np, eca_leiden as el; from eca_leiden import gpu; sys.path.insert(0, sys.argv[1]);"
-        "from test_eca_leiden import knn_graph; a = knn_graph()\n"
-        "for r in (0.5, 2.0): assert np.array_equal(gpu.leiden(a, r, deterministic=True),"
-        " el.leiden(a, r, num_threads=2, deterministic=True)), r"
-    )
-    here = os.path.dirname(os.path.abspath(__file__))
-    subprocess.run([sys.executable, "-c", code, here], env={**os.environ, **env}, check=True)

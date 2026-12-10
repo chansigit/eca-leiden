@@ -34,9 +34,11 @@ def _load():
             lib.elg_device_count.restype = c.c_int
             lib.elg_set_device.restype = c.c_int
             lib.elg_set_device.argtypes = [c.c_int]
+            lib.elg_get_device.restype = c.c_int
             lib.elg_usable.restype = c.c_int
             lib.elg_work_new.restype = c.c_void_p
             lib.elg_work_free.argtypes = [c.c_void_p]
+            lib.elg_work_peers.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
             lib.elg_leiden.restype = c.c_int
             lib.elg_leiden.argtypes = [c.c_int, c.c_void_p, c.c_void_p, c.c_void_p, c.c_int, c.c_int, c.c_double,
                                        c.c_int, c.c_uint64, c.c_double, c.c_double, c.c_double, c.c_int, c.c_int,
@@ -204,24 +206,46 @@ def _call(g, on_device, resolution, it, seed, randomness, tolerance, tolerance_d
 
 
 def leiden(adjacency, resolution=1.0, *, n_iterations=None, seed=0, randomness=0.01, tolerance=1e-4,
-           tolerance_drop=10.0, max_sweeps=6, deterministic=False, workspace=None, return_stats=False):
+           tolerance_drop=10.0, max_sweeps=6, deterministic=False, workspace=None, return_stats=False, devices=None):
     """Leiden communities of a symmetric weighted graph on the current CUDA device; arguments as eca_leiden.leiden
     (no threads). Labels: numpy int32, 0 = the largest community.
 
     adjacency: a scipy sparse matrix (copied to the GPU), a CuPy sparse matrix (used where it is), or the CSR arrays
     as an (indptr, indices, data) tuple of NumPy or CuPy arrays, rows sorted without duplicates: the way in for more
-    than 2**31 edges, which CuPy's sparse matrices cannot hold (and scipy's hold with 64-bit indices only)."""
+    than 2**31 edges, which CuPy's sparse matrices cannot hold (and scipy's hold with 64-bit indices only).
+
+    devices: GPU numbers or None (the current GPU). The first one computes (the current GPU for the call); when a
+    host input does not fit on it, the input and the aggregate graphs go to the others' memory (peer access) before
+    host memory. Labels as on one GPU; worth it with fast links between the GPUs (two H100 SXM: the 95.6 million cell
+    graph 22.7 s against 160 s with host memory, docs/experiments.md 72)."""
     it = _iterations(resolution, n_iterations, max_sweeps)
-    _load()
+    lib = _load()
+    devs = None
+    if devices is not None:
+        count = lib.elg_device_count()
+        devs = [int(d) for d in devices]
+        if not devs or len(set(devs)) < len(devs) or not all(0 <= d < count for d in devs):
+            raise ValueError(f"devices must be distinct GPU numbers below {count} or None; got {devices!r}")
+        if len(devs) > 1 and _on_device(adjacency):
+            raise ValueError("devices: more than one GPU for a host input only (a CuPy input stays where it is)")
     ws = workspace if workspace is not None else Workspace()
-    if not ws._lock.acquire(blocking=False):
-        raise RuntimeError("this Workspace is in use by another call")
+    peers = np.array(devs[1:] if devs else [], dtype=np.int32)
+    home = lib.elg_get_device() if devs else None
+    if devs and (home < 0 or lib.elg_set_device(devs[0]) != 0):
+        raise RuntimeError("eca_leiden.gpu: " + lib.elg_error().decode())
     try:
-        g, on_device = _input(adjacency, ws)
+        if not ws._lock.acquire(blocking=False):
+            raise RuntimeError("this Workspace is in use by another call")
+        try:
+            lib.elg_work_peers(ws._p, peers.ctypes.data, len(peers))
+            g, on_device = _input(adjacency, ws)
+        finally:
+            ws._lock.release()
+        out, stats = _call(g, on_device, resolution, it, seed, randomness, tolerance, tolerance_drop, max_sweeps,
+                           deterministic, ws)
     finally:
-        ws._lock.release()
-    out, stats = _call(g, on_device, resolution, it, seed, randomness, tolerance, tolerance_drop, max_sweeps,
-                       deterministic, ws)
+        if devs:
+            lib.elg_set_device(home)  # the caller's current GPU back
     if return_stats:
         return out, dict(levels=int(stats[0]), sweeps=int(stats[1]), rounds=int(stats[2]), seconds=stats[3])
     return out

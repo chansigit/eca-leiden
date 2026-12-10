@@ -2348,3 +2348,67 @@ on one GPU and its largest buffers, which are read as rows, live elsewhere.
   CPU suite, 22 passed. Each of the six builds forced (`ECA_LEIDEN_ARCH`, a process each) gives through the C
   library, at 1 and 4 threads, the package's znver4 deterministic labels on a 20,000-vertex kNN graph at r 0.5 and 2:
   24 of 24 equal.
+
+## 71. Where a memory tier's seconds go, and the H100's peer link (`runs/eca-leiden-scale-20261206/spill`: `modes.py`, `modes.sh` -> `modes-k32.log`; `p2p_bw2.cu`, `p2p-h100.sbatch` -> `p2p-h100-55211890.log`)
+
+- t5m, deterministic, 0.3.0's GPU code (k32), on a whole A30 of the dev node (24,576 MiB); three calls with one
+  Workspace, the tier forced by environment, `ECA_LEIDEN_VERBOSE=1`. The labels of all four tiers are the same.
+
+  | tier | s (3 calls) | x |
+  |---|---|---|
+  | all on the GPU (`ELG_RELEASE_INPUT=0`) | 4.93 / 4.90 / 4.89 | 1 |
+  | input released above level 0 (=1; aggregates of exact size, long-row batches /16) | 5.45 / 5.39 / 5.37 | 1.10 |
+  | input read in host memory (=2) | 6.26 / 6.16 / 6.10 | 1.25 |
+  | and every aggregate in host memory (=2, `ELG_SPILL=1`) | 12.77 / 12.69 / 12.70 | 2.6 |
+
+  Released input: the aggregation of levels >= 1 counts then writes (iteration 0's level 1 aggregate 0.078 -> 0.140
+  s). Input on the host: level 0's aggregation reads it over the bus (0.23 -> 0.49 s per iteration); level 0's moves
+  are not slower (0.79 -> 0.78 s). Aggregates on the host: written over the bus (iteration 0's level 0 aggregate 0.49
+  -> 1.41 s) and read by the levels above (level 1 move 0.62 -> 0.81 s, aggregate 0.14 -> 0.82 s). So the aggregates
+  in host memory cost most, the input there little.
+- The link to the other GPU, two H100 SXM5 80 GB (sh04-01n05, NV6 between them, PCIe gen 5 x16), `p2p_bw2.cu` (the
+  probe of section 69 plus streaming writes and the native-atomics attribute), GB/s:
+
+  | memory | read | write |
+  |---|---|---|
+  | own | 3,186.6 | 3,062.1 |
+  | the other GPU's (peer access) | 125.5 | 124.4 |
+  | mapped host memory (cudaHostAlloc) | 39.3 | 52.6 |
+
+  Native peer atomics both ways. cudaHostRegister of 4 GiB took 163 ms (then 39.4 read); copies host -> GPU 55.3
+  GB/s registered, 12.3 pageable. On the H100 node the other GPU is 3.2 x the host for reads and can hold the
+  aggregation tables (atomics); on the L40S node (SYS, section 69) the host was faster (24.9 against 20.6 GB/s).
+  Next: on NVLink, aggregates that do not fit go to another GPU's memory before the host's.
+
+## 72. The input and the aggregate graphs on another GPU (`runs/eca-leiden-scale-20261206/spill`: `peer.py`, `peer-h100.sbatch` -> `peer-h100-55255093.log` (package `pkg/k33`), `peer2-h100.sbatch` -> `peer2-h100-55258789.log` (`pkg/k34`), `peer-mem-*.csv`)
+
+- When a call's own GPU has no room for a buffer read as rows (an aggregate graph's idx and w; section 69), it goes
+  to another GPU's memory (cudaMalloc there, peer access from the computing GPU) before pinned host memory; in mode 2
+  the host input's idx and w are copied there too, instead of being read in host memory. Peer buffers, like host
+  ones, are freed at the end of the call. Interface: `gpu.leiden(..., devices=[0, 1])`, the first GPU computes
+  (`elg_work_peers`); a CuPy input never leaves its GPU, so more than one device is an error there.
+- Two H100 SXM5 80 GB with NV6 (sh04-01n07), deterministic, r 1, one Workspace; mode 2 forced
+  (`ELG_RELEASE_INPUT=2 ELG_SPILL=1`: every aggregate away from GPU 0) against a call that fits:
+
+  | graph | on GPU 0 | input on the host, aggregates on the host | input on the host, aggregates on GPU 1 (k33) | input and aggregates on GPU 1 (k34) |
+  |---|---|---|---|---|
+  | t5m (calls 2, 3) | 0.64 / 0.64 s (no tier) | 4.61 / 4.61 | 2.07 / 1.99 | 1.05 / 1.03 |
+  | tall (call 2) | 17.11 s (input released above level 0) | 159.94 | 74.9 | 22.66 |
+
+  Labels: every column equal; tall's equal to the CPU's (`data/tall-cpu-det.npy`). Tall with all on GPU 0 and no
+  tier (`ELG_RELEASE_INPUT=0`) runs out (12,824 MiB asked for, 10,488 free). Tall, k34, aggregates and input on GPU
+  1: GPU 0 peaks at 28.2 GB, GPU 1 at 62.0 GB; move 6.3 s, refinement 5.1, aggregation 7.4 (3 iterations). With
+  the input on the host (k33) each iteration's level 0 took 18 s (aggregation 12 s reading it at 39 GB/s); with
+  the aggregates on the host, level 1 took 10.8 s (1.5 on GPU 1).
+- So, on NVLink, a call that does not fit one GPU runs at 1.3 x the time of one that just fits, against 9.3 x with
+  host memory, and one GPU's capacity is no longer the limit for the edges (the per-vertex arrays and the tables stay
+  on the computing GPU: 28 GB for 95.6 M vertices).
+- Tests: `tests/test_gpu_tiers.py` (the tiers forced, now with `devices=[0, 1]`: the input and every aggregate on
+  GPU 1, the CPU's labels, the caller's current GPU back), each case in a process of its own. Sherlock's gpu
+  partition sets its GPUs to exclusive-process mode: a test process holding GPU 0 (test_gpu.py's checks) makes
+  every child process fail (first run 55287269: 4 failed, "busy or unavailable"), so the module creates no CUDA
+  context itself and skips in that case; it runs in a pytest process of its own. A busy GPU was reported as "this
+  build has no code for it" (cudaFuncGetAttributes' error taken for a missing image): now its own message.
+- Package `pkg/k36` (`spill/suite-2gpu.sbatch` -> `suite-2gpu-55324284.log`, `spill/suite-dev.sh`): two L40S
+  (exclusive-process), the suite 35 passed (C interface and the tier module skipped), then `test_gpu_tiers.py` alone
+  5 passed; dev A30 (default mode), the suite 38 passed (C interface and the two-GPU case skipped).
