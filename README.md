@@ -297,7 +297,8 @@ summing a count the sweep had started rewriting, and the team hung once in the t
 do not change. The GPU code of 0.3.0 keeps less on the GPU (about 30 instead of 56 bytes per stored edge besides
 the input; sections 61 and 68) and is faster on large graphs: on the L40S the fast mode takes 0.31 instead of 0.43 s
 on t5m (5 million Tahoe cells), 0.87 instead of 1.14 s on t10m and 0.65 instead of 1.06 s on Orkut (sections 65
-and 68); the tables above are not redone.
+and 68); the tables above are not redone. 0.3.1 adds `gpu.leiden(..., devices=)`: what does not fit the computing
+GPU goes to the other GPUs' memory before host memory (section 72); nothing else changes.
 
 ## Build and test
 
@@ -315,7 +316,7 @@ The release wheels come from `tools/build-wheels.sh` (apptainer; CUDA_HOME names
 built once for all wheels of a kind in its manylinux image): `general` builds them in the manylinux_2_28 image for
 CPython 3.9 to 3.13; `manylinux2014` the same for glibc 2.17 in the manylinux2014 image, with conda-forge's GCC 14
 (micromamba) and libstdc++ linked in; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's
-compute image, its version marked with the commit (`0.3.0+g<commit>`).
+compute image, its version marked with the commit (`0.3.1+g<commit>`).
 
 The C++ core is compiled six times, for x86-64 (any 64-bit x86 CPU), x86-64-v3 (AVX2), AMD Zen 2, x86-64-v4
 (AVX-512), Intel Skylake-SP and AMD Zen 4, each with `-O3 -ffp-contract=off` and without `-ffast-math`; the newest

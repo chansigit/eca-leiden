@@ -20,7 +20,7 @@ from . import _core  # noqa: E402
 if _mask is not None and os.sched_getaffinity(0) != _mask:
     os.sched_setaffinity(0, _mask)
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = ["leiden", "leiden_many", "quality", "default_iterations", "build", "Workspace"]
 
 build = _core.build  # the C++ core's build in use (one per CPU family; ECA_LEIDEN_ARCH=<name> forces one)
